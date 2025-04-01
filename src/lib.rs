@@ -1,3 +1,5 @@
+pub mod cartesian;
+
 // define a few standard alphabets
 const ALPH_DIGITS: &str = "0123456789";
 const ALPH_UPPER: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
@@ -6,6 +8,7 @@ const ALPH_SPECIAL: &str = " !\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~";
 const ALPH_ALLPRINTABLE: &str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz !\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~";
 
 /// A set of characters that may be used for a certain index of a password candidate.
+#[derive(Debug, Clone, Eq)]
 pub enum CharSet {
     Digits,
     Upper,
@@ -16,13 +19,27 @@ pub enum CharSet {
     Custom(Vec<u8>),
 }
 
+impl PartialEq for CharSet {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Custom(l0), x) => {
+                l0.len() == x.len() && l0.iter().all(|li| x._get_alph_bytes().contains(li))
+            }
+            (x, Self::Custom(l0)) => {
+                l0.len() == x.len() && l0.iter().all(|li| x._get_alph_bytes().contains(li))
+            }
+            _ => core::mem::discriminant(self) == core::mem::discriminant(other),
+        }
+    }
+}
+
 impl CharSet {
     /// A custom `CharSet` based on characters of a string
     pub fn custom_str(s: &str) -> CharSet {
         CharSet::Custom(s.as_bytes().to_vec())
     }
 
-    fn _get_alph(&self) -> &[u8] {
+    fn _get_alph_bytes(&self) -> &[u8] {
         match self {
             CharSet::Digits => ALPH_DIGITS.as_bytes(),
             CharSet::Upper => ALPH_UPPER.as_bytes(),
@@ -34,11 +51,11 @@ impl CharSet {
     }
 
     pub fn iter(&self) -> impl Iterator {
-        self._get_alph().iter()
+        self._get_alph_bytes().iter()
     }
 
     pub fn len(&self) -> usize {
-        self._get_alph().len()
+        self._get_alph_bytes().len()
     }
 }
 
@@ -72,5 +89,22 @@ mod test {
         assert_eq!(CharSet::Lower.len(), 26);
         assert_eq!(CharSet::Special.len(), 33);
         assert_eq!(CharSet::AllPrintable.len(), 10 + 2 * 26 + 33);
+    }
+
+    #[test]
+    fn test_charset_equality() {
+        assert_eq!(CharSet::Upper, CharSet::Upper);
+        assert_ne!(CharSet::Upper, CharSet::Lower);
+        assert_eq!(CharSet::custom_str(ALPH_UPPER), CharSet::Upper);
+        assert_eq!(CharSet::Upper, CharSet::custom_str(ALPH_UPPER));
+        assert_eq!(
+            CharSet::Custom(vec![0, 1, 2, 3]),
+            CharSet::Custom(vec![0, 1, 2, 3])
+        );
+        // not equal
+        assert_ne!(
+            CharSet::Custom(vec![0, 1, 2, 3]),
+            CharSet::Custom(vec![0, 1, 2, 4])
+        );
     }
 }
