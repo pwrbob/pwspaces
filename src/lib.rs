@@ -47,6 +47,25 @@ mod test {
     use super::*;
 
     #[test]
+    /// make sure ALLPRINTABLE contains all other predefined sets
+    fn test_allprintable() {
+        assert_eq!(
+            ALPH_ALLPRINTABLE.len(),
+            ALPH_DIGITS.len() + ALPH_UPPER.len() + ALPH_LOWER.len() + ALPH_SPECIAL.len(),
+        );
+        for s in [
+            ALPH_DIGITS.to_owned(),
+            ALPH_UPPER.to_owned(),
+            ALPH_LOWER.to_owned(),
+            ALPH_SPECIAL.to_owned(),
+        ] {
+            for x in s.chars() {
+                assert!(ALPH_ALLPRINTABLE.contains(x));
+            }
+        }
+    }
+
+    #[test]
     fn test_alphabet_lengths() {
         assert_eq!(CharSet::Digits.len(), 10);
         assert_eq!(CharSet::Upper.len(), 26);
