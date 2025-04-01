@@ -103,5 +103,33 @@ mod test {
     fn test_cartesianunion_equality() {
         let s1 = Cartesian::from_sets(&vec![CartesianSet::from(&[CharSet::Upper, CharSet::Upper])])
             .unwrap();
+        assert!(s1.is_set());
+
+        let s2 = Cartesian::from_sets(&vec![
+            CartesianSet::from(&[CharSet::Digits, CharSet::Lower]),
+            CartesianSet::from(&[CharSet::Upper, CharSet::Upper]),
+        ])
+        .unwrap();
+        assert!(s2.is_union());
+
+        assert_eq!(
+            s2,
+            Cartesian::Union(vec![
+                CartesianSet::from(&[CharSet::Digits, CharSet::Lower]),
+                CartesianSet::from(&[CharSet::Upper, CharSet::Upper]),
+            ])
+        )
     }
+
+    // #[test]
+    // fn test_simplify() {
+    //     // in this case, the second set is a subset of the first one, and does not need to be kept
+    //     let s3 = Cartesian::from_sets(&vec![
+    //         CartesianSet::from(&[CharSet::AllPrintable, CharSet::AllPrintable]),
+    //         CartesianSet::from(&[CharSet::Upper, CharSet::Upper]),
+    //     ])
+    //     .unwrap();
+    //     s3.simplify();
+    //     assert!(s3.is_set());
+    // }
 }
