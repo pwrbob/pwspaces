@@ -50,8 +50,11 @@ impl CharSet {
         }
     }
 
-    pub fn iter(&self) -> impl Iterator {
-        self._get_alph_bytes().iter()
+    pub fn iter(&self) -> CharSetIter {
+        CharSetIter {
+            set: self.clone(),
+            ind: 0,
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -59,9 +62,30 @@ impl CharSet {
     }
 }
 
+#[derive(Clone)]
+pub struct CharSetIter {
+    set: CharSet,
+    ind: usize,
+}
+
+impl Iterator for CharSetIter {
+    type Item = u8;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.ind >= self.set.len() {
+            None
+        } else {
+            let ret = Some(self.set._get_alph_bytes()[self.ind]);
+            self.ind += 1;
+            ret
+        }
+    }
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
+    use itertools::Itertools;
 
     #[test]
     /// make sure ALLPRINTABLE contains all other predefined sets
@@ -106,5 +130,19 @@ mod test {
             CharSet::Custom(vec![0, 1, 2, 3]),
             CharSet::Custom(vec![0, 1, 2, 4])
         );
+    }
+
+    #[test]
+    fn test_charset_iter() {
+        let v = vec![CharSet::Upper, CharSet::Upper];
+        // cartesian product
+        let mut it = v.iter().map(|y| y.iter()).multi_cartesian_product();
+        assert_eq!(it.next(), Some("AA".as_bytes().to_vec()));
+        assert_eq!(it.next(), Some("AB".as_bytes().to_vec()));
+        assert_eq!(it.next(), Some("AC".as_bytes().to_vec()));
+        assert_eq!(it.next(), Some("AD".as_bytes().to_vec()));
+        assert_eq!(it.next(), Some("AE".as_bytes().to_vec()));
+        // ...
+        assert_eq!(it.last(), Some("ZZ".as_bytes().to_vec()));
     }
 }
