@@ -1,5 +1,6 @@
 use crate::CharSet;
 use anyhow::anyhow;
+use either::Either;
 use itertools::Itertools;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -70,6 +71,14 @@ impl Cartesian {
         match self {
             Self::Set(_) => true,
             _ => false,
+        }
+    }
+
+    /// iterate over all password candidates represented by this set
+    pub fn iter_candidates(&self) -> impl Iterator<Item = Vec<u8>> {
+        match self {
+            Self::Set(x) => Either::Left(x.iter()),
+            Self::Union(x) => Either::Right(x.iter().flat_map(|xi| xi.iter())),
         }
     }
 }
@@ -183,6 +192,45 @@ mod test {
         assert_eq!(it.next(), Some(b"Bc4".to_vec()));
         // ...
         assert_eq!(it.last(), Some(b"Zz9".to_vec()));
+    }
+
+    #[test]
+    fn test_cartesian_iter() {
+        let s = Cartesian::from_sets(&vec![
+            CartesianSet::from(&[
+                CharSet::Custom(vec![b'a', b'b', b'c']),
+                CharSet::Custom(vec![b'0', b'1', b'2']),
+            ]),
+            CartesianSet::from(&[
+                CharSet::Custom(vec![b'a', b'b', b'c']),
+                CharSet::Custom(vec![b'3', b'4', b'5']),
+            ]),
+        ])
+        .unwrap();
+
+        let mut it = s.iter_candidates();
+
+        assert_eq!(it.next(), Some(b"a0".to_vec()));
+        assert_eq!(it.next(), Some(b"a1".to_vec()));
+        assert_eq!(it.next(), Some(b"a2".to_vec()));
+        assert_eq!(it.next(), Some(b"b0".to_vec()));
+        assert_eq!(it.next(), Some(b"b1".to_vec()));
+        assert_eq!(it.next(), Some(b"b2".to_vec()));
+        assert_eq!(it.next(), Some(b"c0".to_vec()));
+        assert_eq!(it.next(), Some(b"c1".to_vec()));
+        assert_eq!(it.next(), Some(b"c2".to_vec()));
+
+        assert_eq!(it.next(), Some(b"a3".to_vec()));
+        assert_eq!(it.next(), Some(b"a4".to_vec()));
+        assert_eq!(it.next(), Some(b"a5".to_vec()));
+        assert_eq!(it.next(), Some(b"b3".to_vec()));
+        assert_eq!(it.next(), Some(b"b4".to_vec()));
+        assert_eq!(it.next(), Some(b"b5".to_vec()));
+        assert_eq!(it.next(), Some(b"c3".to_vec()));
+        assert_eq!(it.next(), Some(b"c4".to_vec()));
+        assert_eq!(it.next(), Some(b"c5".to_vec()));
+
+        assert_eq!(it.next(), None);
     }
 
     // #[test]
