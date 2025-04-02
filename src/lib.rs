@@ -51,10 +51,7 @@ impl CharSet {
     }
 
     pub fn iter(&self) -> CharSetIter {
-        CharSetIter {
-            set: self.clone(),
-            ind: 0,
-        }
+        CharSetIter::new(self.clone())
     }
 
     pub fn len(&self) -> usize {
@@ -66,18 +63,40 @@ impl CharSet {
 pub struct CharSetIter {
     set: CharSet,
     ind: usize,
+    rind: usize,
+}
+
+impl CharSetIter {
+    pub fn new(set: CharSet) -> CharSetIter {
+        CharSetIter {
+            ind: 0,
+            rind: set.len(),
+            set,
+        }
+    }
 }
 
 impl Iterator for CharSetIter {
     type Item = u8;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.ind >= self.set.len() {
+        if self.ind >= self.rind {
             None
         } else {
             let ret = Some(self.set._get_alph_bytes()[self.ind]);
             self.ind += 1;
             ret
+        }
+    }
+}
+
+impl DoubleEndedIterator for CharSetIter {
+    fn next_back(&mut self) -> Option<Self::Item> {
+        if self.ind >= self.rind {
+            None
+        } else {
+            self.rind -= 1;
+            Some(self.set._get_alph_bytes()[self.rind])
         }
     }
 }
@@ -134,15 +153,42 @@ mod test {
 
     #[test]
     fn test_charset_iter() {
+        // make sure we iterate over correct set
+        let v: Vec<_> = CharSet::Upper.iter().collect();
+        assert_eq!(v, ALPH_UPPER.as_bytes().to_vec());
+        let v: Vec<_> = CharSet::Lower.iter().collect();
+        assert_eq!(v, ALPH_LOWER.as_bytes().to_vec());
+        let v: Vec<_> = CharSet::AllPrintable.iter().collect();
+        assert_eq!(v, ALPH_ALLPRINTABLE.as_bytes().to_vec());
+
+        // cartesian product
+        let mut it = CharSet::Upper.iter();
+        assert_eq!(it.next(), Some(b'A'));
+        assert_eq!(it.next(), Some(b'B'));
+        assert_eq!(it.next(), Some(b'C'));
+        assert_eq!(it.next(), Some(b'D'));
+        assert_eq!(it.next(), Some(b'E'));
+        // and reverse iteration
+        let mut it = it.rev();
+        assert_eq!(it.next(), Some(b'Z'));
+        assert_eq!(it.next(), Some(b'Y'));
+        assert_eq!(it.next(), Some(b'X'));
+        // remaining elements
+        let rem: Vec<_> = it.collect();
+        assert_eq!(rem.len(), 26 - 5 - 3)
+    }
+
+    #[test]
+    fn test_charset_cartesian_iter() {
         let v = vec![CharSet::Upper, CharSet::Upper];
         // cartesian product
         let mut it = v.iter().map(|y| y.iter()).multi_cartesian_product();
-        assert_eq!(it.next(), Some("AA".as_bytes().to_vec()));
-        assert_eq!(it.next(), Some("AB".as_bytes().to_vec()));
-        assert_eq!(it.next(), Some("AC".as_bytes().to_vec()));
-        assert_eq!(it.next(), Some("AD".as_bytes().to_vec()));
-        assert_eq!(it.next(), Some("AE".as_bytes().to_vec()));
+        assert_eq!(it.next(), Some(b"AA".to_vec()));
+        assert_eq!(it.next(), Some(b"AB".to_vec()));
+        assert_eq!(it.next(), Some(b"AC".to_vec()));
+        assert_eq!(it.next(), Some(b"AD".to_vec()));
+        assert_eq!(it.next(), Some(b"AE".to_vec()));
         // ...
-        assert_eq!(it.last(), Some("ZZ".as_bytes().to_vec()));
+        assert_eq!(it.last(), Some(b"ZZ".to_vec()));
     }
 }
