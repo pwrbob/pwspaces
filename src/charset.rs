@@ -37,10 +37,10 @@ impl PartialEq for CharSet {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Custom(l0), x) => {
-                l0.len() == x.len() && l0.iter().all(|li| x._get_alph_bytes().contains(li))
+                l0.len() == x.len() && l0.iter().all(|li| x.get_alph_bytes().contains(li))
             }
             (x, Self::Custom(l0)) => {
-                l0.len() == x.len() && l0.iter().all(|li| x._get_alph_bytes().contains(li))
+                l0.len() == x.len() && l0.iter().all(|li| x.get_alph_bytes().contains(li))
             }
             _ => core::mem::discriminant(self) == core::mem::discriminant(other),
         }
@@ -53,7 +53,7 @@ impl CharSet {
         CharSet::Custom(s.as_bytes().to_vec())
     }
 
-    fn _get_alph_bytes(&self) -> &[u8] {
+    fn get_alph_bytes(&self) -> &[u8] {
         match self {
             CharSet::Digits => ALPH_DIGITS.as_bytes(),
             CharSet::Upper => ALPH_UPPER.as_bytes(),
@@ -69,13 +69,13 @@ impl CharSet {
     }
 
     pub fn len(&self) -> usize {
-        self._get_alph_bytes().len()
+        self.get_alph_bytes().len()
     }
 
     /// returns the set union of the two `CharSet`s`
     pub fn union(&self, other: &CharSet) -> CharSet {
-        let mut b = self._get_alph_bytes().to_vec();
-        b.extend_from_slice(other._get_alph_bytes());
+        let mut b = self.get_alph_bytes().to_vec();
+        b.extend_from_slice(other.get_alph_bytes());
         let b: Vec<_> = b.into_iter().unique().collect();
         if set_eq(ALPH_DIGITS.as_bytes(), b.as_ref()) {
             CharSet::Digits
@@ -117,7 +117,7 @@ impl Iterator for CharSetIter {
         if self.ind >= self.rind {
             None
         } else {
-            let ret = Some(self.set._get_alph_bytes()[self.ind]);
+            let ret = Some(self.set.get_alph_bytes()[self.ind]);
             self.ind += 1;
             ret
         }
@@ -130,7 +130,7 @@ impl DoubleEndedIterator for CharSetIter {
             None
         } else {
             self.rind -= 1;
-            Some(self.set._get_alph_bytes()[self.rind])
+            Some(self.set.get_alph_bytes()[self.rind])
         }
     }
 }
