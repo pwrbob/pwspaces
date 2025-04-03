@@ -1,4 +1,4 @@
-use crate::CharSet;
+use crate::charset::CharSet;
 use anyhow::anyhow;
 use either::Either;
 use itertools::Itertools;
@@ -138,7 +138,7 @@ impl Cartesian {
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::ALPH_UPPER;
+    use crate::charset::ALPH_UPPER;
 
     #[test]
     fn test_from() {
