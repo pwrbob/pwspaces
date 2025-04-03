@@ -18,6 +18,26 @@ impl CartesianSet {
     pub fn iter(&self) -> impl Iterator<Item = Vec<u8>> {
         self.0.iter().map(|x| x.iter()).multi_cartesian_product()
     }
+
+    /// attempt to merge two sets into one, returning None if it's not possible
+    pub fn merge(&self, other: &CartesianSet) -> Option<CartesianSet> {
+        if self.0.len() == other.0.len() {
+            let mut diff_indices = vec![];
+            for (k, (si, sj)) in self.0.iter().zip(other.0.iter()).enumerate() {
+                if si != sj {
+                    diff_indices.push(k);
+                }
+            }
+            if diff_indices.len() == 1 {
+                let k = diff_indices[0];
+                let newcharset = self.0[k].union(&other.0[k]);
+                let mut ret = self.clone();
+                ret.0[k] = newcharset;
+                return Some(ret);
+            }
+        }
+        None
+    }
 }
 
 #[derive(Debug, Clone, Eq)]
@@ -79,6 +99,38 @@ impl Cartesian {
         match self {
             Self::Set(x) => Either::Left(x.iter()),
             Self::Union(x) => Either::Right(x.iter().flat_map(|xi| xi.iter())),
+        }
+    }
+
+    /// simplify a union set by combining sets that have a simple representation
+    pub fn simplify(&mut self) {
+        let mut changed = true;
+        while changed {
+            match self {
+                // if we only have one set, there's nothing to simplify
+                Self::Set(_) => return,
+                Self::Union(sets) => {
+                    changed = false;
+                    // Union([A, B], [A, C]) => Set([A, D])
+                    'outer: for i in 0..sets.len() - 1 {
+                        for j in i + 1..sets.len() {
+                            println!("i={i}, j={j}");
+                            // try to merge two sets into one
+                            if let Some(newset) = sets[i].merge(&sets[j]) {
+                                sets[i] = newset;
+                                sets.remove(j);
+                                changed = true;
+                                break 'outer;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if let Self::Union(x) = self {
+            if x.len() == 1 {
+                *self = Self::Set(x[0].clone());
+            }
         }
     }
 }
@@ -231,6 +283,34 @@ mod test {
         assert_eq!(it.next(), Some(b"c5".to_vec()));
 
         assert_eq!(it.next(), None);
+    }
+
+    #[test]
+    fn test_cartesian_union_simplify() {
+        let mut s = Cartesian::from_sets(&vec![
+            CartesianSet::from(&[
+                CharSet::Custom(vec![b'a', b'b', b'c']),
+                CharSet::Custom(vec![b'0', b'1', b'2']),
+            ]),
+            CartesianSet::from(&[
+                CharSet::Custom(vec![b'a', b'b', b'c']),
+                CharSet::Custom(vec![b'3', b'4', b'5']),
+            ]),
+            CartesianSet::from(&[
+                CharSet::Custom(vec![b'a', b'b', b'c']),
+                CharSet::Custom(vec![b'6', b'7', b'8', b'9']),
+            ]),
+        ])
+        .unwrap();
+
+        s.simplify();
+
+        let s2 = Cartesian::from_sets(&vec![CartesianSet::from(&[
+            CharSet::Custom(vec![b'a', b'b', b'c']),
+            CharSet::Digits,
+        ])])
+        .unwrap();
+        assert_eq!(s, s2);
     }
 
     // #[test]

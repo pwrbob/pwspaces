@@ -1,3 +1,5 @@
+use itertools::Itertools;
+
 pub mod cartesian;
 
 // define a few standard alphabets
@@ -6,6 +8,20 @@ const ALPH_UPPER: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
 const ALPH_LOWER: &str = "abcdefghijklmnopqrstuvwxyz";
 const ALPH_SPECIAL: &str = " !\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~";
 const ALPH_ALLPRINTABLE: &str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz !\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~";
+
+fn set_eq(a: &[u8], b: &[u8]) -> bool {
+    for ai in a {
+        if !b.contains(ai) {
+            return false;
+        }
+    }
+    for bi in b {
+        if !a.contains(bi) {
+            return false;
+        }
+    }
+    true
+}
 
 /// A set of characters that may be used for a certain index of a password candidate.
 #[derive(Debug, Clone, Eq)]
@@ -56,6 +72,26 @@ impl CharSet {
 
     pub fn len(&self) -> usize {
         self._get_alph_bytes().len()
+    }
+
+    /// returns the set union of the two `CharSet`s`
+    pub fn union(&self, other: &CharSet) -> CharSet {
+        let mut b = self._get_alph_bytes().to_vec();
+        b.extend_from_slice(other._get_alph_bytes());
+        let b: Vec<_> = b.into_iter().unique().collect();
+        if set_eq(ALPH_DIGITS.as_bytes(), b.as_ref()) {
+            CharSet::Digits
+        } else if set_eq(ALPH_UPPER.as_bytes(), b.as_ref()) {
+            CharSet::Upper
+        } else if set_eq(ALPH_LOWER.as_bytes(), b.as_ref()) {
+            CharSet::Lower
+        } else if set_eq(ALPH_SPECIAL.as_bytes(), b.as_ref()) {
+            CharSet::Special
+        } else if set_eq(ALPH_ALLPRINTABLE.as_bytes(), b.as_ref()) {
+            CharSet::AllPrintable
+        } else {
+            CharSet::Custom(b)
+        }
     }
 }
 
