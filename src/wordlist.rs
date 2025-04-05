@@ -212,11 +212,13 @@ mod test {
 
     fn _setup_wordlist_with_index(contents: &[u8], n: usize) -> TempDir {
         let tempdir = _setup_wordlist(contents);
+        let mut wordlist = tempdir.path().to_path_buf();
+        wordlist.push("list.txt");
         // create an index- here we have so few file that we only have one entry
         let mut index = tempdir.path().to_path_buf();
         let indexfile = format!("word_index-{}.bin", n);
         index.push(&indexfile);
-        std::fs::write(index, [0_u8; 4]).unwrap();
+        create_index(&wordlist, &index, n).unwrap();
         // create a meta file
         let mut meta = tempdir.path().to_path_buf();
         meta.push("meta.json");
@@ -226,7 +228,7 @@ mod test {
             &json!(
                 {
                     "word_index_files": {
-                        "100": indexfile
+                        format!("{}", n): indexfile
                     }
                 }
             ),
