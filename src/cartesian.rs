@@ -114,7 +114,6 @@ impl Cartesian {
                     // Union([A, B], [A, C]) => Set([A, D])
                     'outer: for i in 0..sets.len() - 1 {
                         for j in i + 1..sets.len() {
-                            println!("i={i}, j={j}");
                             // try to merge two sets into one
                             if let Some(newset) = sets[i].merge(&sets[j]) {
                                 sets[i] = newset;
