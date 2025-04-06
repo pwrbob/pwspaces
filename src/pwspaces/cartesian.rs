@@ -1,4 +1,4 @@
-use crate::charset::CharSet;
+use super::charset::CharSet;
 use anyhow::anyhow;
 use either::Either;
 use itertools::Itertools;
@@ -41,12 +41,12 @@ impl CartesianSet {
 }
 
 #[derive(Debug, Clone, Eq)]
-pub enum Cartesian {
+pub enum CartesianSpace {
     Set(CartesianSet),
     Union(Vec<CartesianSet>),
 }
 
-impl PartialEq for Cartesian {
+impl PartialEq for CartesianSpace {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Set(l0), Self::Set(r0)) => l0 == r0,
@@ -59,15 +59,15 @@ impl PartialEq for Cartesian {
     }
 }
 
-impl Cartesian {
-    pub fn from_charsets(charsets: &[CharSet]) -> Cartesian {
-        Cartesian::Set(CartesianSet::from(charsets))
+impl CartesianSpace {
+    pub fn from_charsets(charsets: &[CharSet]) -> CartesianSpace {
+        CartesianSpace::Set(CartesianSet::from(charsets))
     }
 
-    pub fn from_sets(sets: &Vec<CartesianSet>) -> anyhow::Result<Cartesian> {
+    pub fn from_sets(sets: &Vec<CartesianSet>) -> anyhow::Result<CartesianSpace> {
         match sets.len() {
             0 => Err(anyhow!("no sets given")),
-            1 => Ok(Cartesian::Set(sets[0].clone())),
+            1 => Ok(CartesianSpace::Set(sets[0].clone())),
             _ => {
                 let l = sets[0].len();
                 for s in &sets[1..] {
@@ -75,7 +75,7 @@ impl Cartesian {
                         return Err(anyhow!("given sets don't all have the same length!"));
                     }
                 }
-                Ok(Cartesian::Union(sets.clone()))
+                Ok(CartesianSpace::Union(sets.clone()))
             }
         }
     }
@@ -137,21 +137,21 @@ impl Cartesian {
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::charset::ALPH_UPPER;
+    use crate::pwspaces::charset::ALPH_UPPER;
 
     #[test]
     fn test_from() {
-        let s1 = Cartesian::from_charsets(&[CharSet::Upper]);
-        assert_eq!(s1, Cartesian::Set(CartesianSet(vec![CharSet::Upper])));
+        let s1 = CartesianSpace::from_charsets(&[CharSet::Upper]);
+        assert_eq!(s1, CartesianSpace::Set(CartesianSet(vec![CharSet::Upper])));
 
-        let s2 = Cartesian::from_sets(&vec![
+        let s2 = CartesianSpace::from_sets(&vec![
             CartesianSet::from(&[CharSet::Upper, CharSet::Upper]),
             CartesianSet::from(&[CharSet::Upper, CharSet::Upper]),
         ])
         .unwrap();
         assert_eq!(
             s2,
-            Cartesian::Union(vec![
+            CartesianSpace::Union(vec![
                 CartesianSet(vec![CharSet::Upper, CharSet::Upper]),
                 CartesianSet(vec![CharSet::Upper, CharSet::Upper])
             ])
@@ -160,16 +160,16 @@ mod test {
 
     #[test]
     fn test_cartesianset_equality() {
-        let s1 = Cartesian::from_charsets(&[CharSet::Upper]);
-        let s2 = Cartesian::from_charsets(&[CharSet::custom_str(ALPH_UPPER)]);
+        let s1 = CartesianSpace::from_charsets(&[CharSet::Upper]);
+        let s2 = CartesianSpace::from_charsets(&[CharSet::custom_str(ALPH_UPPER)]);
         assert_eq!(s1, s2);
 
-        let s1 = Cartesian::from_charsets(&[CharSet::Upper, CharSet::Upper]);
-        let s2 = Cartesian::from_charsets(&[CharSet::Upper, CharSet::custom_str(ALPH_UPPER)]);
+        let s1 = CartesianSpace::from_charsets(&[CharSet::Upper, CharSet::Upper]);
+        let s2 = CartesianSpace::from_charsets(&[CharSet::Upper, CharSet::custom_str(ALPH_UPPER)]);
         assert_eq!(s1, s2);
 
-        let s1 = Cartesian::from_charsets(&[CharSet::Upper, CharSet::Upper, CharSet::Upper]);
-        let s2 = Cartesian::from_charsets(&[
+        let s1 = CartesianSpace::from_charsets(&[CharSet::Upper, CharSet::Upper, CharSet::Upper]);
+        let s2 = CartesianSpace::from_charsets(&[
             CharSet::Upper,
             CharSet::Upper,
             CharSet::custom_str(ALPH_UPPER),
@@ -177,7 +177,7 @@ mod test {
         assert_eq!(s1, s2);
 
         // just one CartesianSet -> Cartesian::Set(..)
-        let s1 = Cartesian::from_sets(&vec![CartesianSet::from(&[CharSet::Upper, CharSet::Upper])])
+        let s1 = CartesianSpace::from_sets(&vec![CartesianSet::from(&[CharSet::Upper, CharSet::Upper])])
             .unwrap();
         assert!(s1.is_set());
     }
@@ -185,7 +185,7 @@ mod test {
     #[test]
     fn test_cartesianunion_equality_basic() {
         // multiple CartesianSet entries -> Cartesian::Union(..)
-        let s2 = Cartesian::from_sets(&vec![
+        let s2 = CartesianSpace::from_sets(&vec![
             CartesianSet::from(&[CharSet::Digits, CharSet::Lower]),
             CartesianSet::from(&[CharSet::Upper, CharSet::Upper]),
         ])
@@ -194,7 +194,7 @@ mod test {
 
         assert_eq!(
             s2,
-            Cartesian::Union(vec![
+            CartesianSpace::Union(vec![
                 CartesianSet::from(&[CharSet::Digits, CharSet::Lower]),
                 CartesianSet::from(&[CharSet::Upper, CharSet::Upper]),
             ])
@@ -204,13 +204,13 @@ mod test {
     /// order of sets in cartesian product doesn't matter
     #[test]
     fn test_cartesianunion_equality_ordering() {
-        let s1 = Cartesian::from_sets(&vec![
+        let s1 = CartesianSpace::from_sets(&vec![
             CartesianSet::from(&[CharSet::Digits, CharSet::Lower]),
             CartesianSet::from(&[CharSet::Upper, CharSet::Upper]),
         ])
         .unwrap();
 
-        let s2 = Cartesian::from_sets(&vec![
+        let s2 = CartesianSpace::from_sets(&vec![
             CartesianSet::from(&[CharSet::Upper, CharSet::Upper]),
             CartesianSet::from(&[CharSet::Digits, CharSet::Lower]),
         ])
@@ -247,7 +247,7 @@ mod test {
 
     #[test]
     fn test_cartesian_iter() {
-        let s = Cartesian::from_sets(&vec![
+        let s = CartesianSpace::from_sets(&vec![
             CartesianSet::from(&[
                 CharSet::Custom(vec![b'a', b'b', b'c']),
                 CharSet::Custom(vec![b'0', b'1', b'2']),
@@ -286,7 +286,7 @@ mod test {
 
     #[test]
     fn test_cartesian_union_simplify() {
-        let mut s = Cartesian::from_sets(&vec![
+        let mut s = CartesianSpace::from_sets(&vec![
             CartesianSet::from(&[
                 CharSet::Custom(vec![b'a', b'b', b'c']),
                 CharSet::Custom(vec![b'0', b'1', b'2']),
@@ -304,7 +304,7 @@ mod test {
 
         s.simplify();
 
-        let s2 = Cartesian::from_sets(&vec![CartesianSet::from(&[
+        let s2 = CartesianSpace::from_sets(&vec![CartesianSet::from(&[
             CharSet::Custom(vec![b'a', b'b', b'c']),
             CharSet::Digits,
         ])])

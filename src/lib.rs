@@ -1,5 +1,6 @@
-pub mod cartesian;
-pub mod charset;
+/// Module containing various password candidate spaces
+pub mod pwspaces;
+/// General wordlist functionality like indexing, reading, etc.
 pub mod wordlist;
 
 pub trait CandidateSpace {

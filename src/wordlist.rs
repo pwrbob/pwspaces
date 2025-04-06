@@ -1,7 +1,7 @@
 use std::{
     collections::HashMap,
     fs::{File, metadata},
-    io::{BufRead, BufReader, Read, Seek, SeekFrom},
+    io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom},
     ops::Range,
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
@@ -14,18 +14,47 @@ type PasswordCandidate = Vec<u8>;
 
 #[derive(Deserialize, Serialize)]
 struct WordListMeta {
-    // map of `N` to `word_index-<N>.bin`
+    /// number of elements in the wordlist
+    size: usize,
+    /// map of `N` to `word_index-<N>.bin`
     word_index_files: HashMap<usize, PathBuf>,
 }
 
+/// Represents a wordlist with accompanying metadata.
+/// For candidate spaces based on wordlists, see `WordListSpace`.
 struct WordList {
     /// path to the directory containing the wordlist and its indices
     basedir: PathBuf,
 }
 
 impl WordList {
-    pub fn new(basedir: PathBuf) -> WordList {
+    /// load an existing wordlist that was previously imported
+    pub fn load(basedir: PathBuf) -> WordList {
         WordList { basedir }
+    }
+
+    /// import a new wordlist and create all required indices
+    pub fn import(wordlist: &Path, basedir: PathBuf) -> anyhow::Result<WordList> {
+        // copy the wordlist
+        let mut wordlistfile = basedir.clone();
+        wordlistfile.push("list.txt");
+        std::fs::copy(wordlist, &wordlistfile)?;
+        // create indices
+        let mut indexfile = basedir.clone();
+        let n = 5000;
+        indexfile.push(format!("word_index-{n}.bin"));
+        let size = create_index(&wordlistfile, &indexfile, n)?;
+        // store metadata
+        let word_index_files = HashMap::from([(n, indexfile)]);
+        let meta = WordListMeta {
+            size,
+            word_index_files,
+        };
+        let mut metafile = basedir.clone();
+        metafile.push("meta.json");
+        let w = BufWriter::new(File::create(&metafile)?);
+        serde_json::to_writer(w, &meta)?;
+        Ok(Self::load(basedir))
     }
 
     /// Load password candidates represented by this candidate set from the wordlist
@@ -113,7 +142,8 @@ impl WordList {
 }
 
 /// Create the file `indexfile` with the byte indices of each `n`-th word in `wordlist`.
-pub fn create_index(wordlist: &Path, indexfile: &Path, n: usize) -> anyhow::Result<()> {
+/// Returns the number of words in the file
+pub fn create_index(wordlist: &Path, indexfile: &Path, n: usize) -> anyhow::Result<usize> {
     let md = metadata(wordlist)?;
     let file_size = md.size() as usize;
     if !md.is_file() {
@@ -141,7 +171,7 @@ pub fn create_index(wordlist: &Path, indexfile: &Path, n: usize) -> anyhow::Resu
     // now, write the indices to file
     let outbuf: Vec<u8> = indices.iter().map(|x| x.to_be_bytes()).flatten().collect();
     std::fs::write(indexfile, &outbuf)?;
-    Ok(())
+    Ok(word_index)
 }
 
 #[cfg(test)]
@@ -161,7 +191,7 @@ mod test {
 
         // iterate over elements
 
-        let wl = WordList::new(tempdir.path().to_path_buf());
+        let wl = WordList::load(tempdir.path().to_path_buf());
         let c = wl.load_candidates(0..4).unwrap();
         assert_eq!(
             c,
@@ -212,28 +242,11 @@ mod test {
 
     fn _setup_wordlist_with_index(contents: &[u8], n: usize) -> TempDir {
         let tempdir = _setup_wordlist(contents);
-        let mut wordlist = tempdir.path().to_path_buf();
-        wordlist.push("list.txt");
-        // create an index- here we have so few file that we only have one entry
-        let mut index = tempdir.path().to_path_buf();
-        let indexfile = format!("word_index-{}.bin", n);
-        index.push(&indexfile);
-        create_index(&wordlist, &index, n).unwrap();
-        // create a meta file
-        let mut meta = tempdir.path().to_path_buf();
-        meta.push("meta.json");
-        let w = std::fs::File::create(&meta).unwrap();
-        serde_json::to_writer(
-            w,
-            &json!(
-                {
-                    "word_index_files": {
-                        format!("{}", n): indexfile
-                    }
-                }
-            ),
-        )
-        .unwrap();
+        let mut wordlist_orig = tempdir.path().to_path_buf();
+        wordlist_orig.push("tmp.txt");
+        std::fs::write(&wordlist_orig, contents).unwrap();
+        let _wl = WordList::import(&wordlist_orig, tempdir.path().to_path_buf()).unwrap();
+        std::fs::remove_file(wordlist_orig).unwrap();
         tempdir
     }
 
@@ -241,7 +254,7 @@ mod test {
     fn test_index_read() {
         // iterate over elements
         let tempdir = _setup_wordlist_with_index(b"Asdf\nBla\nQwerty\nPassword1", 100);
-        let wl = WordList::new(tempdir.path().to_path_buf());
+        let wl = WordList::load(tempdir.path().to_path_buf());
         let c = wl.load_candidates(0..4).unwrap();
         assert_eq!(
             c,
@@ -258,7 +271,7 @@ mod test {
     fn test_index_read2() {
         // iterate over elements
         let tempdir = _setup_wordlist_with_index(b"Asdf\nBla\nQwerty\nPassword1", 100);
-        let wl = WordList::new(tempdir.path().to_path_buf());
+        let wl = WordList::load(tempdir.path().to_path_buf());
         let c = wl.load_candidates(0..4).unwrap();
         assert_eq!(
             c,
@@ -278,7 +291,7 @@ mod test {
             b"Asdf\nBla\nQwerty\nPassword1\nAsdf\nBla\nQwerty\nPassword1",
             2,
         );
-        let wl = WordList::new(tempdir.path().to_path_buf());
+        let wl = WordList::load(tempdir.path().to_path_buf());
 
         let c1 = wl.load_candidates(0..4).unwrap();
         let c2 = wl.load_candidates(4..8).unwrap();
@@ -299,5 +312,19 @@ mod test {
             b"Bla".to_vec(),
         ];
         assert_eq!(c3, expected);
+    }
+
+    #[test]
+    fn test_index_wordcount() {
+        // test that create_index returns the correct number of words in the file
+        let tempdir = _setup_wordlist(b"Asdf\nBla\nQwerty\nPassword1");
+        let mut wordlist = tempdir.path().to_path_buf();
+        wordlist.push("list.txt");
+        // create an index- here we have so few file that we only have one entry
+        let mut index = tempdir.path().to_path_buf();
+        let indexfile = format!("word_index-{}.bin", 2);
+        index.push(&indexfile);
+        let size = create_index(&wordlist, &index, 2).unwrap();
+        assert_eq!(size, 4);
     }
 }
