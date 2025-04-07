@@ -3,6 +3,8 @@ pub mod pwspaces;
 /// General wordlist functionality like indexing, reading, etc.
 pub mod wordlist;
 
+type PasswordCandidate = Vec<u8>;
+
 pub trait CandidateSpace {
     /// iterate over elements in the space
     fn iter(&self) -> impl Iterator;

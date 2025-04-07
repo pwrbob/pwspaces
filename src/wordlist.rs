@@ -1,3 +1,6 @@
+use crate::PasswordCandidate;
+use anyhow::anyhow;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     fs::{File, metadata},
@@ -6,14 +9,11 @@ use std::{
     os::unix::fs::MetadataExt,
     path::{Path, PathBuf},
 };
-
-use anyhow::anyhow;
-use serde::{Deserialize, Serialize};
-
-type PasswordCandidate = Vec<u8>;
+use uuid::Uuid;
 
 #[derive(Deserialize, Serialize)]
 struct WordListMeta {
+    wordlist_id: Uuid,
     /// number of elements in the wordlist
     size: usize,
     /// map of `N` to `word_index-<N>.bin`
@@ -34,19 +34,25 @@ impl WordList {
     }
 
     /// import a new wordlist and create all required indices
-    pub fn import(wordlist: &Path, basedir: PathBuf) -> anyhow::Result<WordList> {
+    pub fn import(
+        wordlist: &Path,
+        basedir: PathBuf,
+        index_step: Option<usize>,
+    ) -> anyhow::Result<WordList> {
         // copy the wordlist
         let mut wordlistfile = basedir.clone();
         wordlistfile.push("list.txt");
         std::fs::copy(wordlist, &wordlistfile)?;
         // create indices
         let mut indexfile = basedir.clone();
-        let n = 5000;
+        let n = index_step.unwrap_or(5000);
         indexfile.push(format!("word_index-{n}.bin"));
         let size = create_index(&wordlistfile, &indexfile, n)?;
         // store metadata
         let word_index_files = HashMap::from([(n, indexfile)]);
+        let wordlist_id = Uuid::new_v4();
         let meta = WordListMeta {
+            wordlist_id,
             size,
             word_index_files,
         };
@@ -176,7 +182,6 @@ pub fn create_index(wordlist: &Path, indexfile: &Path, n: usize) -> anyhow::Resu
 
 #[cfg(test)]
 mod test {
-    use serde_json::json;
     use tempfile::TempDir;
 
     use super::*;
@@ -245,7 +250,7 @@ mod test {
         let mut wordlist_orig = tempdir.path().to_path_buf();
         wordlist_orig.push("tmp.txt");
         std::fs::write(&wordlist_orig, contents).unwrap();
-        let _wl = WordList::import(&wordlist_orig, tempdir.path().to_path_buf()).unwrap();
+        let _wl = WordList::import(&wordlist_orig, tempdir.path().to_path_buf(), Some(n)).unwrap();
         std::fs::remove_file(wordlist_orig).unwrap();
         tempdir
     }

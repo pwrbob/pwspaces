@@ -1,4 +1,5 @@
 use super::charset::CharSet;
+use crate::PasswordCandidate;
 use anyhow::anyhow;
 use either::Either;
 use itertools::Itertools;
@@ -15,7 +16,7 @@ impl CartesianSet {
         self.0.len()
     }
 
-    pub fn iter(&self) -> impl Iterator<Item = Vec<u8>> {
+    pub fn iter(&self) -> impl Iterator<Item = PasswordCandidate> {
         self.0.iter().map(|x| x.iter()).multi_cartesian_product()
     }
 
@@ -95,14 +96,14 @@ impl CartesianSpace {
     }
 
     /// iterate over all password candidates represented by this set
-    pub fn iter_candidates(&self) -> impl Iterator<Item = Vec<u8>> {
+    pub fn iter_candidates(&self) -> impl Iterator<Item = PasswordCandidate> {
         match self {
             Self::Set(x) => Either::Left(x.iter()),
             Self::Union(x) => Either::Right(x.iter().flat_map(|xi| xi.iter())),
         }
     }
 
-    /// simplify a union set by combining sets that have a simple representation
+    /// simplify a union set by combining sets that have a simpler representation
     pub fn simplify(&mut self) {
         let mut changed = true;
         while changed {
@@ -153,7 +154,7 @@ mod test {
             s2,
             CartesianSpace::Union(vec![
                 CartesianSet(vec![CharSet::Upper, CharSet::Upper]),
-                CartesianSet(vec![CharSet::Upper, CharSet::Upper])
+                CartesianSet(vec![CharSet::Upper, CharSet::Upper]),
             ])
         );
     }
@@ -177,8 +178,9 @@ mod test {
         assert_eq!(s1, s2);
 
         // just one CartesianSet -> Cartesian::Set(..)
-        let s1 = CartesianSpace::from_sets(&vec![CartesianSet::from(&[CharSet::Upper, CharSet::Upper])])
-            .unwrap();
+        let s1 =
+            CartesianSpace::from_sets(&vec![CartesianSet::from(&[CharSet::Upper, CharSet::Upper])])
+                .unwrap();
         assert!(s1.is_set());
     }
 
