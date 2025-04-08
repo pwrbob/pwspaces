@@ -22,7 +22,8 @@ struct WordListMeta {
 
 /// Represents a wordlist with accompanying metadata.
 /// For candidate spaces based on wordlists, see `WordListSpace`.
-struct WordList {
+#[derive(Clone)]
+pub struct WordList {
     /// path to the directory containing the wordlist and its indices
     basedir: PathBuf,
 }
@@ -63,7 +64,7 @@ impl WordList {
         Ok(Self::load(basedir))
     }
 
-    /// Load password candidates represented by this candidate set from the wordlist
+    /// Load words in the given range from the wordlist
     pub fn load_candidates(&self, r: Range<usize>) -> anyhow::Result<Vec<PasswordCandidate>> {
         // convention 1: metadata about the wordlist is contained in the file `<basedir>/meta.json`
         let mut meta_path = self.basedir.clone();
@@ -144,6 +145,15 @@ impl WordList {
             }
         }
         Ok(ret)
+    }
+
+    pub fn get(&self, i: usize) -> Option<PasswordCandidate> {
+        let mut data = self.load_candidates(i..i + 1).ok()?;
+        if data.len() < 1 {
+            None
+        } else {
+            Some(data.remove(0))
+        }
     }
 }
 
