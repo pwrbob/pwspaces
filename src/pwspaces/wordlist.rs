@@ -22,8 +22,7 @@ impl IndexSet {
             .sum()
     }
 
-    /// Create a new `IndexSet` containing the given number of indices
-    /// while removing them from this set.
+    /// Create a new `IndexSet` containing the given number of indices while removing them from this set.
     pub fn split_off(&mut self, size: usize) -> IndexSet {
         let mut newrangeset = RangeSet::<[RangeInclusive<u32>; 1]>::new();
         let mut count = 0;

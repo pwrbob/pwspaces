@@ -1,4 +1,4 @@
-use hashcrab_spaces::pwspaces::CharSet;
+use pwspaces::CharSet;
 use itertools::Itertools;
 
 fn main() {
