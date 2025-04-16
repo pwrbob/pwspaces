@@ -87,6 +87,10 @@ impl CandidateSpace for WordListSpace {
 
         ret
     }
+
+    fn contains(&self, candidate: &PasswordCandidate) -> bool {
+        todo!()
+    }
 }
 
 #[cfg(test)]
