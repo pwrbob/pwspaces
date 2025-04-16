@@ -73,19 +73,17 @@ impl CandidateSpace for WordListSpace {
     }
 
     fn split_off(&mut self, size: usize) -> Option<impl CandidateSpace> {
-        let mut ret = None;
         if self.len() < size {
-            ret = Some(self.clone());
+            let ret = Some(self.clone());
             self.indices = IndexSet::new();
+            ret
         } else {
             let indices = self.indices.split_off(size);
-            ret = Some(WordListSpace {
+            Some(WordListSpace {
                 wordlist: self.wordlist.clone(),
                 indices,
             })
         }
-
-        ret
     }
 
     fn contains(&self, candidate: &PasswordCandidate) -> bool {

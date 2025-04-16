@@ -2,6 +2,8 @@ use itertools::Itertools;
 
 // define a few standard alphabets
 pub(crate) const ALPH_DIGITS: &str = "0123456789";
+pub(crate) const ALPH_HEX_LOWER: &str = "0123456789abcdef";
+pub(crate) const ALPH_HEX_UPPER: &str = "0123456789ABCDEF";
 pub(crate) const ALPH_UPPER: &str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ";
 pub(crate) const ALPH_LOWER: &str = "abcdefghijklmnopqrstuvwxyz";
 pub(crate) const ALPH_SPECIAL: &str = " !\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~";
@@ -29,6 +31,8 @@ pub enum CharSet {
     Lower,
     Special,
     AllPrintable,
+    HexLower,
+    HexUpper,
     /// A custom set of arbitrary bytes to be used as a charset
     Custom(Vec<u8>),
 }
@@ -60,6 +64,8 @@ impl CharSet {
             CharSet::Lower => ALPH_LOWER.as_bytes(),
             CharSet::Special => ALPH_SPECIAL.as_bytes(),
             CharSet::AllPrintable => ALPH_ALLPRINTABLE.as_bytes(),
+            CharSet::HexLower => ALPH_HEX_LOWER.as_bytes(),
+            CharSet::HexUpper => ALPH_HEX_UPPER.as_bytes(),
             CharSet::Custom(x) => &x[..],
         }
     }
@@ -70,6 +76,10 @@ impl CharSet {
 
     pub fn len(&self) -> usize {
         self.get_alph_bytes().len()
+    }
+
+    pub fn contains(&self, x: &u8) -> bool {
+        self.get_alph_bytes().contains(x)
     }
 
     /// returns the set union of the two `CharSet`s`
@@ -87,6 +97,10 @@ impl CharSet {
             CharSet::Special
         } else if set_eq(ALPH_ALLPRINTABLE.as_bytes(), b.as_ref()) {
             CharSet::AllPrintable
+        } else if set_eq(ALPH_HEX_LOWER.as_bytes(), b.as_ref()) {
+            CharSet::HexLower
+        } else if set_eq(ALPH_HEX_UPPER.as_bytes(), b.as_ref()) {
+            CharSet::HexUpper
         } else {
             CharSet::Custom(b)
         }
@@ -166,6 +180,8 @@ mod test {
         assert_eq!(CharSet::Lower.len(), 26);
         assert_eq!(CharSet::Special.len(), 33);
         assert_eq!(CharSet::AllPrintable.len(), 10 + 2 * 26 + 33);
+        assert_eq!(CharSet::HexLower.len(), 16);
+        assert_eq!(CharSet::HexUpper.len(), 16);
     }
 
     #[test]
