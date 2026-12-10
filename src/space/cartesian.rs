@@ -291,6 +291,13 @@ impl CartesianSpace {
         self.sets.len() == 1
     }
 
+    /// Check membership in O(members x dimensions) without allocating.
+    pub fn contains_candidate(&self, candidate: &[u8]) -> bool {
+        self.sets
+            .iter()
+            .any(|set| set.contains_candidate(candidate))
+    }
+
     /// Iterate over all candidates of all members.
     pub fn iter_candidates(&self) -> impl Iterator<Item = PasswordCandidate> + '_ {
         self.sets.iter().flat_map(|set| set.iter())

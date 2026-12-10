@@ -1,6 +1,8 @@
 use rust_decimal::Decimal;
 use std::ops::Range;
 
+/// Set operations over candidate spaces.
+pub mod setops;
 /// Module containing various password candidate spaces
 pub mod space;
 /// General wordlist functionality like indexing, reading, etc.
@@ -11,6 +13,7 @@ pub use space::CharSet;
 pub use space::ConcreteSpace;
 pub use space::InlineWordListSpace;
 pub use space::WordListSpace;
+pub use setops::{difference, DifferenceStats, Fact, FactRelation, FactSide};
 
 /// A single password candidate (raw bytes).
 pub type PasswordCandidate = Vec<u8>;
