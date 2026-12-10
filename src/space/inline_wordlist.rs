@@ -161,11 +161,7 @@ mod test {
         assert_eq!(space.len(), Decimal::from(3));
         assert_eq!(
             space.iter().collect::<Vec<_>>(),
-            vec![
-                b"root".to_vec(),
-                b"letmein".to_vec(),
-                b"qwerty".to_vec()
-            ]
+            vec![b"root".to_vec(), b"letmein".to_vec(), b"qwerty".to_vec()]
         );
     }
 
@@ -218,7 +214,10 @@ mod test {
         let space = InlineWordListSpace::new(vec![b"password".to_vec(), b"admin".to_vec()]);
         let json = serde_json::to_string(&space).unwrap();
         assert_eq!(json, r#"{"words":["password","admin"]}"#);
-        assert_eq!(serde_json::from_str::<InlineWordListSpace>(&json).unwrap(), space);
+        assert_eq!(
+            serde_json::from_str::<InlineWordListSpace>(&json).unwrap(),
+            space
+        );
     }
 
     #[test]
@@ -227,7 +226,10 @@ mod test {
         let json = serde_json::to_string(&space).unwrap();
         assert!(!json.contains("\\u0000"), "json must not contain \\u0000");
         assert_eq!(json, r#"{"words":["$HEX[70617300776f7264]","ok"]}"#);
-        assert_eq!(serde_json::from_str::<InlineWordListSpace>(&json).unwrap(), space);
+        assert_eq!(
+            serde_json::from_str::<InlineWordListSpace>(&json).unwrap(),
+            space
+        );
     }
 
     #[test]
@@ -243,7 +245,10 @@ mod test {
             json,
             r#"{"words":["$HEX[fffe80]","plain","$HEX[244845585b34315d]","$HEX[zz]"]}"#
         );
-        assert_eq!(serde_json::from_str::<InlineWordListSpace>(&json).unwrap(), space);
+        assert_eq!(
+            serde_json::from_str::<InlineWordListSpace>(&json).unwrap(),
+            space
+        );
     }
 
     #[test]

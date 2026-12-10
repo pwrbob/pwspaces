@@ -10,13 +10,13 @@ pub mod space;
 /// General wordlist functionality like indexing, reading, etc.
 pub mod wordlist;
 
+pub use bloom::Bloom;
+pub use setops::{DifferenceStats, Fact, FactRelation, FactSide, difference};
 pub use space::CartesianSpace;
 pub use space::CharSet;
 pub use space::ConcreteSpace;
 pub use space::InlineWordListSpace;
 pub use space::WordListSpace;
-pub use bloom::Bloom;
-pub use setops::{difference, DifferenceStats, Fact, FactRelation, FactSide};
 
 /// A single password candidate (raw bytes).
 pub type PasswordCandidate = Vec<u8>;

@@ -26,6 +26,7 @@ use std::ops::Range;
 /// that implements [`CandidateSpace`] by delegating to the inner variant.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum ConcreteSpace {
     Cartesian(CartesianSpace),
     Wordlist(WordListSpace),
@@ -101,7 +102,10 @@ mod test {
             r#"{"type":"inline_wordlist","words":["password","admin"]}"#
         );
         let back: ConcreteSpace = serde_json::from_str(&json).unwrap();
-        assert_eq!(back.iter().collect::<Vec<_>>(), space.iter().collect::<Vec<_>>());
+        assert_eq!(
+            back.iter().collect::<Vec<_>>(),
+            space.iter().collect::<Vec<_>>()
+        );
     }
 
     #[test]

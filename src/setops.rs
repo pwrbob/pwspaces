@@ -166,8 +166,11 @@ fn classify_sorted_cov<'a>(cov: &'a ConcreteSpace) -> anyhow::Result<SortedCov<'
         ConcreteSpace::InlineWordlist(iws) => {
             let mut words: Vec<PasswordCandidate> = iws.iter().collect();
             words.sort();
-            let words: Box<dyn Iterator<Item = anyhow::Result<PasswordCandidate>> + 'a> =
-                Box::new(words.into_iter().map(|w| Ok::<_, anyhow::Error>(w)));
+            let words: Box<dyn Iterator<Item = anyhow::Result<PasswordCandidate>> + 'a> = Box::new(
+                words
+                    .into_iter()
+                    .map(Ok::<PasswordCandidate, anyhow::Error>),
+            );
             SortedCov::Merge(words.peekable())
         }
         ConcreteSpace::Cartesian(cs) => {
@@ -240,14 +243,14 @@ fn wordlist_difference(
                     _ => break,
                 }
             }
-            if let Some(Ok(cw)) = cov.words.peek() {
-                if cw.as_slice() == word.as_slice() {
-                    covered = true;
-                    cov.base_hits += 1;
-                    cov.matched_in_base += 1;
-                    cov.words.next();
-                    cov.distinct += 1;
-                }
+            if let Some(Ok(cw)) = cov.words.peek()
+                && cw.as_slice() == word.as_slice()
+            {
+                covered = true;
+                cov.base_hits += 1;
+                cov.matched_in_base += 1;
+                cov.words.next();
+                cov.distinct += 1;
             }
         }
 
@@ -265,7 +268,7 @@ fn wordlist_difference(
 
     // Drain coverage streams so their distinct counts are complete.
     for cov in merge_covs.iter_mut() {
-        while let Some(item) = cov.words.next() {
+        for item in cov.words.by_ref() {
             item?;
             cov.distinct += 1;
         }
@@ -582,8 +585,8 @@ mod test {
         let dir = tempfile::tempdir().unwrap();
         let src = dir.path().join("src.txt");
         std::fs::write(&src, contents).unwrap();
-        let wl = crate::wordlist::WordList::import(&src, dir.path().to_path_buf(), Some(2))
-            .unwrap();
+        let wl =
+            crate::wordlist::WordList::import(&src, dir.path().to_path_buf(), Some(2)).unwrap();
         std::fs::remove_file(&src).unwrap();
         (dir, wl)
     }
@@ -612,7 +615,11 @@ mod test {
             "word_index_files": {},
             "sorted": null,
         });
-        std::fs::write(dir.path().join("meta.json"), serde_json::to_vec(&meta).unwrap()).unwrap();
+        std::fs::write(
+            dir.path().join("meta.json"),
+            serde_json::to_vec(&meta).unwrap(),
+        )
+        .unwrap();
         let wl = crate::wordlist::WordList::load(dir.path().to_path_buf()).unwrap();
         (dir, wl)
     }
@@ -767,9 +774,8 @@ mod test {
         let (_dir, wl) = import(b"a\nb\nc\nab");
         let base = ConcreteSpace::Wordlist(full(&wl));
         // One-character candidates from {a, b}.
-        let cov = ConcreteSpace::Cartesian(CartesianSpace::from_charsets(&[
-            CharSet::custom_str("ab"),
-        ]));
+        let cov =
+            ConcreteSpace::Cartesian(CartesianSpace::from_charsets(&[CharSet::custom_str("ab")]));
         let (out, stats) = run(&base, &[cov]).unwrap();
         assert_eq!(out, vec![b"c".to_vec(), b"ab".to_vec()]);
         assert_eq!(stats.kept_count, Decimal::from(2));
@@ -882,8 +888,10 @@ mod test {
 
     #[test]
     fn test_inline_base_minus_wordlist_coverage() {
-        let (_dir, wl) = import(b"b
-c");
+        let (_dir, wl) = import(
+            b"b
+c",
+        );
         let base = inline(&[b"a", b"b", b"c", b"d"]);
         let cov = ConcreteSpace::Wordlist(full(&wl));
         let (out, stats) = run(&base, &[cov]).unwrap();
@@ -939,8 +947,10 @@ c");
 
     #[test]
     fn test_cartesian_base_minus_wordlist_coverage() {
-        let (_dir, wl) = import(b"b
-d");
+        let (_dir, wl) = import(
+            b"b
+d",
+        );
         let base = cartesian(&[CharSet::custom_str("abc")]);
         let cov = ConcreteSpace::Wordlist(full(&wl));
         let (out, stats) = run(&base, &[cov]).unwrap();
@@ -966,8 +976,10 @@ d");
 
     #[test]
     fn test_enumerated_missing_sorted_coverage_degrades() {
-        let (_dir, wl) = handmade(b"a
-");
+        let (_dir, wl) = handmade(
+            b"a
+",
+        );
         let base = inline(&[b"a", b"b"]);
         let cov = ConcreteSpace::Wordlist(full(&wl));
         let (out, stats) = run(&base, &[cov]).unwrap();

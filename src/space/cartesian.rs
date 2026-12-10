@@ -105,7 +105,7 @@ impl CartesianSet {
             if chunk < size {
                 continue;
             }
-            if best.as_ref().map_or(true, |(b, _, _)| chunk < *b) {
+            if best.as_ref().is_none_or(|(b, _, _)| chunk < *b) {
                 best = Some((chunk, i, k));
             }
         }
@@ -387,7 +387,7 @@ impl CandidateSpace for CartesianSpace {
             } else {
                 set.min_chunk(need).unwrap_or(len)
             };
-            if best.as_ref().map_or(true, |(b, _)| chunk < *b) {
+            if best.as_ref().is_none_or(|(b, _)| chunk < *b) {
                 best = Some((chunk, idx));
             }
         }
@@ -454,11 +454,13 @@ mod test {
         assert!(!s2.is_single());
 
         // overlapping members are rejected instead of normalised
-        assert!(CartesianSpace::from_sets(&[
-            set(&[CharSet::Upper, CharSet::Upper]),
-            set(&[CharSet::Upper, CharSet::Upper]),
-        ])
-        .is_err());
+        assert!(
+            CartesianSpace::from_sets(&[
+                set(&[CharSet::Upper, CharSet::Upper]),
+                set(&[CharSet::Upper, CharSet::Upper]),
+            ])
+            .is_err()
+        );
     }
 
     #[test]
@@ -708,12 +710,7 @@ mod test {
         .unwrap();
         assert_eq!(
             s.get_range(0..4).unwrap(),
-            vec![
-                b"a".to_vec(),
-                b"b".to_vec(),
-                b"c".to_vec(),
-                b"d".to_vec()
-            ]
+            vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec(), b"d".to_vec()]
         );
         assert_eq!(
             s.get_range(1..3).unwrap(),
@@ -749,8 +746,8 @@ mod test {
 
     #[test]
     fn test_serde_union_roundtrip() {
-        let s = CartesianSpace::from_sets(&[set(&[CharSet::Digits]), set(&[CharSet::Upper])])
-            .unwrap();
+        let s =
+            CartesianSpace::from_sets(&[set(&[CharSet::Digits]), set(&[CharSet::Upper])]).unwrap();
         let json = serde_json::to_string(&s).unwrap();
         assert_eq!(json, r#"{"sets":[["digits"],["upper"]]}"#);
         assert_eq!(serde_json::from_str::<CartesianSpace>(&json).unwrap(), s);

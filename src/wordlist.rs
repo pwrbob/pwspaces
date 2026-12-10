@@ -26,6 +26,7 @@ use crate::PasswordCandidate;
 use crate::bloom::Bloom;
 use anyhow::{anyhow, bail};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     fs::{File, metadata},
@@ -33,7 +34,6 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
 };
-use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 /// Number of sorted words covered by one checkpoint offset.
@@ -388,12 +388,10 @@ impl WordList {
     /// the wordlist has no sorted files or the sorted lookup fails. For
     /// duplicate words the first occurrence is returned.
     pub fn find(&self, candidate: &[u8]) -> Option<u32> {
-        if self.meta.sorted.is_some() {
-            if let Ok(Some(mut reader)) = self.sorted_reader() {
-                if let Ok(found) = reader.find(candidate) {
-                    return found;
-                }
-            }
+        if let Ok(Some(mut reader)) = self.sorted_reader()
+            && let Ok(found) = reader.find(candidate)
+        {
+            return found;
         }
         self.find_linear(candidate)
     }
@@ -502,7 +500,7 @@ fn num_blocks(unique_words: usize, checkpoint: usize) -> usize {
     if unique_words == 0 {
         0
     } else {
-        (unique_words + checkpoint - 1) / checkpoint
+        unique_words.div_ceil(checkpoint)
     }
 }
 
@@ -683,8 +681,7 @@ pub(crate) fn create_sorted_list(
     drop(f);
 
     fn word_cmp(arena: &[u8], a: &SortEntry, b: &SortEntry) -> std::cmp::Ordering {
-        arena[a.offset..a.offset + a.len as usize]
-            .cmp(&arena[b.offset..b.offset + b.len as usize])
+        arena[a.offset..a.offset + a.len as usize].cmp(&arena[b.offset..b.offset + b.len as usize])
     }
 
     entries.sort_by(|a, b| word_cmp(&arena, a, b).then(a.orig.cmp(&b.orig)));
@@ -704,15 +701,15 @@ pub(crate) fn create_sorted_list(
         {
             let mut out = BufWriter::new(tmp.as_file());
             entries.sort_by_key(|e| e.orig);
-            for i in 0..entries.len() {
-                let start = entries[i].offset;
-                let len = entries[i].len as usize;
+            for (new_index, entry) in entries.iter_mut().enumerate() {
+                let start = entry.offset;
+                let len = entry.len as usize;
                 let word = &arena[start..start + len];
                 out.write_all(word)?;
                 out.write_all(b"\n")?;
                 list_hasher.update(word);
                 list_hasher.update(b"\n");
-                entries[i].orig = i as u32;
+                entry.orig = new_index as u32;
             }
             out.flush()?;
         }
@@ -1022,10 +1019,7 @@ mod test {
 
     #[test]
     fn test_index_read3() {
-        let tempdir = _setup_wordlist_with_index(
-            b"Aaa\nBbb\nCcc\nDdd\nEee\nFff\nGgg\nHhh",
-            2,
-        );
+        let tempdir = _setup_wordlist_with_index(b"Aaa\nBbb\nCcc\nDdd\nEee\nFff\nGgg\nHhh", 2);
         let wl = WordList::load(tempdir.path().to_path_buf()).unwrap();
 
         let c1 = wl.load_candidates(0..4).unwrap();

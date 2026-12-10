@@ -18,20 +18,23 @@ pub(crate) fn is_hex_pattern(s: &str) -> bool {
 /// and PostgreSQL `jsonb` rejects) and bytes that would look like a `$HEX`
 /// pattern on decode.
 pub(crate) fn encode(bytes: &[u8]) -> String {
-    if let Ok(s) = std::str::from_utf8(bytes) {
-        if !is_hex_pattern(s) && !s.contains('\0') {
-            return s.to_string();
-        }
+    if let Ok(s) = std::str::from_utf8(bytes)
+        && !is_hex_pattern(s)
+        && !s.contains('\0')
+    {
+        return s.to_string();
     }
     format!("$HEX[{}]", hex::encode(bytes))
 }
 
 /// Decode bytes produced by [`encode`].
 pub(crate) fn decode(s: &str) -> Vec<u8> {
-    if s.len() >= 6 && s.starts_with("$HEX[") && s.ends_with(']') {
-        if let Ok(bytes) = hex::decode(&s[5..s.len() - 1]) {
-            return bytes;
-        }
+    if s.len() >= 6
+        && s.starts_with("$HEX[")
+        && s.ends_with(']')
+        && let Ok(bytes) = hex::decode(&s[5..s.len() - 1])
+    {
+        return bytes;
     }
     s.as_bytes().to_vec()
 }

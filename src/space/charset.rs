@@ -297,7 +297,10 @@ mod test {
 
     #[test]
     fn test_charset_serde_named() {
-        assert_eq!(serde_json::to_string(&CharSet::Digits).unwrap(), "\"digits\"");
+        assert_eq!(
+            serde_json::to_string(&CharSet::Digits).unwrap(),
+            "\"digits\""
+        );
         assert_eq!(
             serde_json::to_string(&CharSet::AllPrintable).unwrap(),
             "\"all_printable\""
@@ -366,7 +369,7 @@ mod test {
 
     #[test]
     fn test_charset_cartesian_iter() {
-        let v = vec![CharSet::Upper, CharSet::Upper];
+        let v = [CharSet::Upper, CharSet::Upper];
         // cartesian product
         let mut it = v.iter().map(|y| y.iter()).multi_cartesian_product();
         assert_eq!(it.next(), Some(b"AA".to_vec()));

@@ -36,8 +36,7 @@ fn fnv1a(bytes: &[u8], offset: u64) -> u64 {
 fn positions(word: &[u8], num_bits: u64, num_hashes: u32) -> impl Iterator<Item = usize> {
     let h1 = fnv1a(word, FNV_OFFSET_1);
     let h2 = fnv1a(word, FNV_OFFSET_2);
-    (0..num_hashes)
-        .map(move |i| (h1.wrapping_add((i as u64).wrapping_mul(h2)) % num_bits) as usize)
+    (0..num_hashes).map(move |i| (h1.wrapping_add((i as u64).wrapping_mul(h2)) % num_bits) as usize)
 }
 
 /// A bloom filter over a wordlist's words.
@@ -63,7 +62,11 @@ impl Bloom {
             MIN_BITS
         };
         let k = ((m as f64 / n.max(1) as f64) * ln2).round();
-        let k = if k.is_finite() && k >= 1.0 { k as u32 } else { 1 };
+        let k = if k.is_finite() && k >= 1.0 {
+            k as u32
+        } else {
+            1
+        };
         (m, k)
     }
 

@@ -62,7 +62,7 @@ impl IndexSet {
             }
             if r.end() - r.start() + 1 > size as u32 - count {
                 // split and remove
-                newrangeset.insert_range(r.start().clone()..=(r.start() + size as u32 - count - 1));
+                newrangeset.insert_range(*r.start()..=(r.start() + size as u32 - count - 1));
                 count += size as u32 - count;
             } else {
                 // range is equal or smaller: keep the whole thing
@@ -143,10 +143,7 @@ impl WordListSpace {
 
     /// Create a space covering only the given `(start, end)` inclusive index
     /// ranges. Every range must lie within the wordlist.
-    pub fn from_ranges(
-        wordlist: WordList,
-        ranges: &[(u32, u32)],
-    ) -> anyhow::Result<WordListSpace> {
+    pub fn from_ranges(wordlist: WordList, ranges: &[(u32, u32)]) -> anyhow::Result<WordListSpace> {
         let len = wordlist.len();
         for &(start, end) in ranges {
             if start > end || end as usize >= len {
@@ -346,10 +343,7 @@ mod test {
         assert_eq!(chunk.len(), Decimal::from(3));
         assert_eq!(space.len(), Decimal::from(7));
         let words: Vec<_> = chunk.iter().collect();
-        assert_eq!(
-            words,
-            vec![b"w0".to_vec(), b"w1".to_vec(), b"w2".to_vec()]
-        );
+        assert_eq!(words, vec![b"w0".to_vec(), b"w1".to_vec(), b"w2".to_vec()]);
     }
 
     #[test]
@@ -423,10 +417,7 @@ mod test {
         let (_dir, space) = _test_space(5);
         let sub = WordListSpace::from_ranges(space.wordlist().clone(), &[(1, 2), (4, 4)]).unwrap();
         let words: Vec<_> = sub.iter().collect();
-        assert_eq!(
-            words,
-            vec![b"w1".to_vec(), b"w2".to_vec(), b"w4".to_vec()]
-        );
+        assert_eq!(words, vec![b"w1".to_vec(), b"w2".to_vec(), b"w4".to_vec()]);
     }
 
     #[test]
@@ -493,7 +484,10 @@ mod test {
         let back: WordListSpace = serde_json::from_str(&json).unwrap();
         assert_eq!(back.index_ranges(), sub.index_ranges());
         assert_eq!(back.len(), Decimal::from(3));
-        assert_eq!(back.iter().collect::<Vec<_>>(), sub.iter().collect::<Vec<_>>());
+        assert_eq!(
+            back.iter().collect::<Vec<_>>(),
+            sub.iter().collect::<Vec<_>>()
+        );
     }
 
     #[test]
