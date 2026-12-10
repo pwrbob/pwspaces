@@ -26,7 +26,6 @@ use crate::PasswordCandidate;
 use crate::bloom::Bloom;
 use anyhow::{anyhow, bail};
 use serde::{Deserialize, Serialize};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
     collections::HashMap,
     fs::{File, metadata},
@@ -44,10 +43,6 @@ const SORTED_INDICES_FILE: &str = "sorted_indices.bin";
 const SORTED_OFFSETS_PREFIX: &str = "sorted_offsets_";
 /// Persisted bloom filter file.
 const BLOOM_FILE: &str = "bloom.bin";
-/// Counter making concurrent bloom builds use distinct temporary files.
-static BLOOM_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
-/// Temporary file holding the de-duplicated list before it replaces `list.txt`.
-const LIST_DEDUP_FILE: &str = "list.txt.dedup.tmp";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct SortedIndexMeta {
@@ -87,8 +82,6 @@ struct WordListMeta {
 /// The result of building the sorted index, including de-duplication details.
 pub(crate) struct SortedBuild {
     meta: SortedIndexMeta,
-    /// temporary file holding the de-duplicated list, if duplicates were found
-    deduped_list: Option<PathBuf>,
     source_hash: [u8; 32],
     list_hash: [u8; 32],
     removed_duplicates: usize,
@@ -253,11 +246,9 @@ impl WordList {
         let index_name = PathBuf::from(format!("word_index-{n}.bin"));
         let index_path = basedir.join(&index_name);
         // The sorted pass also de-duplicates: if the list contained duplicate
-        // words, it writes a de-duplicated list in first-occurrence order.
+        // words, it replaces `list.txt` with a de-duplicated version in
+        // first-occurrence order.
         let build = create_sorted_list(&list_path, &basedir, SORTED_CHECKPOINT)?;
-        if let Some(deduped) = &build.deduped_list {
-            std::fs::rename(deduped, &list_path)?;
-        }
         let size = create_index(&list_path, &index_path, n)?;
         if size > u32::MAX as usize {
             bail!("wordlist has more than u32::MAX words");
@@ -484,13 +475,12 @@ impl WordList {
         for word in self.stream_candidates(0..self.len())? {
             bloom.insert(&word);
         }
-        let tmp = self.basedir.join(format!(
-            "{BLOOM_FILE}.{}.{}.tmp",
-            std::process::id(),
-            BLOOM_TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::write(&tmp, bloom.encode(n))?;
-        std::fs::rename(&tmp, &path)?;
+        let mut tmp = tempfile::Builder::new()
+            .prefix(".bloom-")
+            .tempfile_in(&self.basedir)?;
+        tmp.write_all(&bloom.encode(n))?;
+        tmp.flush()?;
+        tmp.persist(&path).map_err(|e| e.error)?;
         Ok(bloom)
     }
 
@@ -563,9 +553,7 @@ fn uuid_from_hash(hex_hash: &str) -> Uuid {
     let hash = parse_hash(hex_hash).expect("list hash is validated on load");
     let mut bytes = [0u8; 16];
     bytes.copy_from_slice(&hash[..16]);
-    bytes[6] = (bytes[6] & 0x0f) | 0x80;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    Uuid::from_bytes(bytes)
+    Uuid::new_v8(bytes)
 }
 
 /// Streaming iterator over a range of words in a wordlist file.
@@ -692,6 +680,7 @@ pub(crate) fn create_sorted_list(
         });
         offset += l;
     }
+    drop(f);
 
     fn word_cmp(arena: &[u8], a: &SortEntry, b: &SortEntry) -> std::cmp::Ordering {
         arena[a.offset..a.offset + a.len as usize]
@@ -703,29 +692,35 @@ pub(crate) fn create_sorted_list(
     entries.dedup_by(|a, b| word_cmp(&arena, a, b) == std::cmp::Ordering::Equal);
     let source_hash: [u8; 32] = source_hasher.finalize().into();
     let removed_duplicates = total_entries - entries.len();
-    let (deduped_list, list_hash) = if removed_duplicates > 0 {
+    let list_hash: [u8; 32] = if removed_duplicates > 0 {
         // Write unique words in first-occurrence order, renumbering the
         // surviving entries to match the rewritten list, then restore word
         // order for the sorted files.
-        let deduped_path = basedir.join(LIST_DEDUP_FILE);
-        let mut out = BufWriter::new(File::create(&deduped_path)?);
+        let parent = wordlist.parent().unwrap_or_else(|| Path::new("."));
+        let tmp = tempfile::Builder::new()
+            .prefix(".list-dedup-")
+            .tempfile_in(parent)?;
         let mut list_hasher = Sha256::new();
-        entries.sort_by_key(|e| e.orig);
-        for i in 0..entries.len() {
-            let start = entries[i].offset;
-            let len = entries[i].len as usize;
-            let word = &arena[start..start + len];
-            out.write_all(word)?;
-            out.write_all(b"\n")?;
-            list_hasher.update(word);
-            list_hasher.update(b"\n");
-            entries[i].orig = i as u32;
+        {
+            let mut out = BufWriter::new(tmp.as_file());
+            entries.sort_by_key(|e| e.orig);
+            for i in 0..entries.len() {
+                let start = entries[i].offset;
+                let len = entries[i].len as usize;
+                let word = &arena[start..start + len];
+                out.write_all(word)?;
+                out.write_all(b"\n")?;
+                list_hasher.update(word);
+                list_hasher.update(b"\n");
+                entries[i].orig = i as u32;
+            }
+            out.flush()?;
         }
-        out.flush()?;
+        tmp.persist(wordlist).map_err(|e| e.error)?;
         entries.sort_by(|a, b| word_cmp(&arena, a, b));
-        (Some(deduped_path), list_hasher.finalize().into())
+        list_hasher.finalize().into()
     } else {
-        (None, canonical_hasher.finalize().into())
+        canonical_hasher.finalize().into()
     };
 
     let words_path = basedir.join(SORTED_WORDS_FILE);
@@ -764,7 +759,6 @@ pub(crate) fn create_sorted_list(
     };
     Ok(SortedBuild {
         meta,
-        deduped_list,
         source_hash,
         list_hash,
         removed_duplicates,
