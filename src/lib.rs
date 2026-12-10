@@ -1,11 +1,11 @@
 use std::ops::Range;
 
 /// Module containing various password candidate spaces
-pub mod pwspaces;
+pub mod space;
 /// General wordlist functionality like indexing, reading, etc.
 pub mod wordlist;
 
-pub use pwspaces::CharSet;
+pub use space::CharSet;
 
 type PasswordCandidate = Vec<u8>;
 

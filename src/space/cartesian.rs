@@ -138,7 +138,7 @@ impl CartesianSpace {
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::pwspaces::charset::ALPH_UPPER;
+    use crate::space::charset::ALPH_UPPER;
 
     #[test]
     fn test_from() {
