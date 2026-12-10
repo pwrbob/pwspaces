@@ -6,10 +6,13 @@
 
 mod cartesian;
 mod charset;
+mod hexbytes;
+mod inline_wordlist;
 mod wordlist;
 
 pub use cartesian::CartesianSpace;
 pub use charset::CharSet;
+pub use inline_wordlist::InlineWordListSpace;
 pub use wordlist::WordListSpace;
 
 use crate::{CandidateSpace, PasswordCandidate};
@@ -24,6 +27,7 @@ use std::ops::Range;
 pub enum ConcreteSpace {
     Cartesian(CartesianSpace),
     Wordlist(WordListSpace),
+    InlineWordlist(InlineWordListSpace),
 }
 
 impl ConcreteSpace {
@@ -38,6 +42,7 @@ impl CandidateSpace for ConcreteSpace {
         match self {
             Self::Cartesian(cs) => cs.iter(),
             Self::Wordlist(ws) => ws.iter(),
+            Self::InlineWordlist(iw) => iw.iter(),
         }
     }
 
@@ -45,6 +50,7 @@ impl CandidateSpace for ConcreteSpace {
         match self {
             Self::Cartesian(cs) => cs.get_range(range),
             Self::Wordlist(ws) => ws.get_range(range),
+            Self::InlineWordlist(iw) => iw.get_range(range),
         }
     }
 
@@ -52,6 +58,7 @@ impl CandidateSpace for ConcreteSpace {
         match self {
             Self::Cartesian(cs) => cs.len(),
             Self::Wordlist(ws) => ws.len(),
+            Self::InlineWordlist(iw) => iw.len(),
         }
     }
 
@@ -59,6 +66,7 @@ impl CandidateSpace for ConcreteSpace {
         match self {
             Self::Cartesian(cs) => cs.split_off(size),
             Self::Wordlist(ws) => ws.split_off(size),
+            Self::InlineWordlist(iw) => iw.split_off(size),
         }
     }
 
@@ -66,6 +74,7 @@ impl CandidateSpace for ConcreteSpace {
         match self {
             Self::Cartesian(cs) => cs.contains(candidate),
             Self::Wordlist(ws) => ws.contains(candidate),
+            Self::InlineWordlist(iw) => iw.contains(candidate),
         }
     }
 

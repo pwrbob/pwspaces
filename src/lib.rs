@@ -9,10 +9,17 @@ pub mod wordlist;
 pub use space::CartesianSpace;
 pub use space::CharSet;
 pub use space::ConcreteSpace;
+pub use space::InlineWordListSpace;
 pub use space::WordListSpace;
 
 /// A single password candidate (raw bytes).
 pub type PasswordCandidate = Vec<u8>;
+
+/// Round a requested split size up to a whole number of at least one, matching
+/// the at-least contract of [`CandidateSpace::split_off`].
+pub(crate) fn split_size(size: Decimal) -> Decimal {
+    size.max(Decimal::ONE).ceil()
+}
 
 /// Trait that all password candidate spaces must implement.
 ///
@@ -22,7 +29,11 @@ pub type PasswordCandidate = Vec<u8>;
 pub trait CandidateSpace: Send + Sync {
     /// iterate over elements in the space
     fn iter(&self) -> Box<dyn Iterator<Item = PasswordCandidate> + '_>;
-    /// get a certain range of elements in the space
+    /// Get a range of elements in the space.
+    ///
+    /// The range is clamped to the size of the space, so a range extending past
+    /// the end yields the elements that exist. `None` is reserved for failures
+    /// such as unreadable backing files.
     fn get_range(&self, range: Range<usize>) -> Option<Vec<PasswordCandidate>>;
     /// number of elements in the space
     fn len(&self) -> Decimal;

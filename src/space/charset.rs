@@ -1,6 +1,8 @@
 use itertools::Itertools;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use super::hexbytes;
+
 // define a few standard alphabets
 pub(crate) const ALPH_DIGITS: &str = "0123456789";
 pub(crate) const ALPH_HEX_LOWER: &str = "0123456789abcdef";
@@ -44,43 +46,16 @@ impl CustomBytes {
     }
 }
 
-fn is_hex_pattern(s: &str) -> bool {
-    s.len() >= 6
-        && s.starts_with("$HEX[")
-        && s.ends_with(']')
-        && s[5..s.len() - 1].chars().all(|c| c.is_ascii_hexdigit())
-}
-
-/// Serialize custom bytes as a string, using `$HEX[..]` when the bytes are not
-/// losslessly representable as UTF-8 or could be mistaken for a `$HEX` pattern.
-fn encode_bytes(bytes: &[u8]) -> String {
-    if let Ok(s) = std::str::from_utf8(bytes) {
-        if !is_hex_pattern(s) && !s.contains('\0') {
-            return s.to_string();
-        }
-    }
-    format!("$HEX[{}]", hex::encode(bytes))
-}
-
-fn decode_bytes(s: &str) -> Vec<u8> {
-    if s.len() >= 6 && s.starts_with("$HEX[") && s.ends_with(']') {
-        if let Ok(bytes) = hex::decode(&s[5..s.len() - 1]) {
-            return bytes;
-        }
-    }
-    s.as_bytes().to_vec()
-}
-
 impl Serialize for CustomBytes {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(&encode_bytes(self.as_slice()))
+        serializer.serialize_str(&hexbytes::encode(self.as_slice()))
     }
 }
 
 impl<'de> Deserialize<'de> for CustomBytes {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         let s = String::deserialize(deserializer)?;
-        Ok(CustomBytes::new(decode_bytes(&s)))
+        Ok(CustomBytes::new(hexbytes::decode(&s)))
     }
 }
 

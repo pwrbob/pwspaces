@@ -7,11 +7,7 @@ use rust_decimal::{Decimal, prelude::ToPrimitive};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use std::ops::Range;
 
-/// Round a requested split size up to a whole number of at least one, matching
-/// the at-least contract of [`CandidateSpace::split_off`].
-fn split_size(size: Decimal) -> Decimal {
-    size.max(Decimal::ONE).ceil()
-}
+use crate::split_size;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CartesianSet(Vec<CharSet>);
