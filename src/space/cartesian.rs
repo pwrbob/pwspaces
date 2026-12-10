@@ -4,6 +4,7 @@ use anyhow::anyhow;
 use either::Either;
 use itertools::Itertools;
 use rust_decimal::{Decimal, prelude::ToPrimitive};
+use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
 use std::ops::Range;
 
 /// Round a requested split size up to a whole number of at least one, matching
@@ -163,6 +164,59 @@ impl PartialEq for CartesianSpace {
                 l0.iter().all(|li| r0.contains(li)) && r0.iter().all(|ri| l0.contains(ri))
             }
             _ => false,
+        }
+    }
+}
+
+impl Serialize for CartesianSpace {
+    /// Serializes as `{"sets": [[charset, ..], ..]}`.
+    ///
+    /// An empty space serializes as `{"sets": []}`; a zero-dimension set, which
+    /// contains the single empty candidate, serializes as `{"sets": [[]]}`.
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeStruct;
+        let sets: Vec<Vec<CharSet>> = if self.is_empty() {
+            Vec::new()
+        } else {
+            match self {
+                Self::Set(set) => vec![set.charsets().to_vec()],
+                Self::Union(sets) => sets.iter().map(|s| s.charsets().to_vec()).collect(),
+            }
+        };
+        let mut state = serializer.serialize_struct("CartesianSpace", 1)?;
+        state.serialize_field("sets", &sets)?;
+        state.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for CartesianSpace {
+    /// Accepts `{"sets": []}` as the empty space. Sets without candidates (a
+    /// charset dimension with no bytes) are dropped, so those inputs also
+    /// canonicalise to the empty space.
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Helper {
+            sets: Vec<Vec<CharSet>>,
+        }
+        let helper = Helper::deserialize(deserializer)?;
+        let mut sets: Vec<CartesianSet> = helper
+            .sets
+            .iter()
+            .map(|s| CartesianSet::from(s))
+            .filter(|s| s.num_elements() > Decimal::ZERO)
+            .collect();
+        match sets.len() {
+            0 => Ok(Self::Union(Vec::new())),
+            1 => Ok(Self::Set(sets.remove(0))),
+            _ => {
+                let dims = sets[0].len();
+                if sets[1..].iter().any(|s| s.len() != dims) {
+                    return Err(de::Error::custom(
+                        "cartesian sets in a union must have the same number of dimensions",
+                    ));
+                }
+                Ok(Self::Union(sets))
+            }
         }
     }
 }
@@ -697,5 +751,71 @@ mod test {
     fn test_to_concrete() {
         let s = CartesianSpace::from_charsets(&[CharSet::Digits]);
         assert!(matches!(s.to_concrete(), ConcreteSpace::Cartesian(_)));
+    }
+
+    #[test]
+    fn test_serde_set_roundtrip() {
+        let s = CartesianSpace::from_charsets(&[CharSet::Digits, CharSet::Upper]);
+        let json = serde_json::to_string(&s).unwrap();
+        assert_eq!(json, r#"{"sets":[["digits","upper"]]}"#);
+        assert_eq!(serde_json::from_str::<CartesianSpace>(&json).unwrap(), s);
+    }
+
+    #[test]
+    fn test_serde_union_roundtrip() {
+        let s = CartesianSpace::from_sets(&[
+            CartesianSet::from(&[CharSet::Digits]),
+            CartesianSet::from(&[CharSet::Upper]),
+        ])
+        .unwrap();
+        let json = serde_json::to_string(&s).unwrap();
+        assert_eq!(json, r#"{"sets":[["digits"],["upper"]]}"#);
+        assert_eq!(serde_json::from_str::<CartesianSpace>(&json).unwrap(), s);
+    }
+
+    #[test]
+    fn test_serde_empty_space() {
+        let s = CartesianSpace::Union(Vec::new());
+        let json = serde_json::to_string(&s).unwrap();
+        assert_eq!(json, r#"{"sets":[]}"#);
+        let back: CartesianSpace = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, s);
+        assert!(back.is_empty());
+    }
+
+    #[test]
+    fn test_serde_zero_dimensional_set() {
+        let s = CartesianSpace::Set(CartesianSet::from(&[]));
+        assert_eq!(s.len(), Decimal::ONE);
+        let json = serde_json::to_string(&s).unwrap();
+        assert_eq!(json, r#"{"sets":[[]]}"#);
+        let back: CartesianSpace = serde_json::from_str(&json).unwrap();
+        assert_eq!(back, s);
+        assert_eq!(back.iter().collect::<Vec<_>>(), vec![Vec::<u8>::new()]);
+    }
+
+    #[test]
+    fn test_serde_normalises_empty_members() {
+        // A charset with no bytes makes a set with no candidates: it is dropped.
+        let s: CartesianSpace = serde_json::from_str(r#"{"sets":[[{"custom":""}]]}"#).unwrap();
+        assert_eq!(s, CartesianSpace::Union(Vec::new()));
+        assert!(s.is_empty());
+
+        let s: CartesianSpace =
+            serde_json::from_str(r#"{"sets":[[{"custom":""}],["digits"]]}"#).unwrap();
+        assert_eq!(s, CartesianSpace::from_charsets(&[CharSet::Digits]));
+
+        // An empty space is always written as {"sets":[]}, never as a set with
+        // an empty charset.
+        let s = CartesianSpace::Set(CartesianSet::from(&[CharSet::custom(Vec::<u8>::new())]));
+        assert_eq!(serde_json::to_string(&s).unwrap(), r#"{"sets":[]}"#);
+    }
+
+    #[test]
+    fn test_serde_rejects_mismatched_dimensions() {
+        assert!(
+            serde_json::from_str::<CartesianSpace>(r#"{"sets":[["digits"],["digits","upper"]]}"#)
+                .is_err()
+        );
     }
 }
