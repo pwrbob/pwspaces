@@ -1,6 +1,9 @@
-use crate::{CandidateSpace, PasswordCandidate, wordlist::WordList};
+use crate::{
+    CandidateSpace, ConcreteSpace, PasswordCandidate, wordlist::WordList,
+};
 use derived_deref::{Deref, DerefMut};
 use range_set::RangeSet;
+use rust_decimal::{Decimal, prelude::ToPrimitive};
 use std::ops::RangeInclusive;
 
 #[derive(Deref, DerefMut, Clone)]
@@ -58,28 +61,31 @@ pub struct WordListSpace {
 }
 
 impl CandidateSpace for WordListSpace {
-    fn iter(&self) -> impl Iterator<Item = PasswordCandidate> {
-        self.indices
-            .iter()
-            .filter_map(|i| self.wordlist.get(i as usize))
+    fn iter(&self) -> Box<dyn Iterator<Item = PasswordCandidate> + '_> {
+        Box::new(
+            self.indices
+                .iter()
+                .filter_map(|i| self.wordlist.get(i as usize)),
+        )
     }
 
     fn get_range(&self, range: std::ops::Range<usize>) -> Option<Vec<crate::PasswordCandidate>> {
         self.wordlist.load_candidates(range).ok()
     }
 
-    fn len(&self) -> usize {
-        self.indices.len()
+    fn len(&self) -> Decimal {
+        Decimal::from(self.indices.len())
     }
 
-    fn split_off(&mut self, size: usize) -> Option<impl CandidateSpace> {
+    fn split_off(&mut self, size: Decimal) -> Box<dyn CandidateSpace> {
         if self.len() < size {
-            let ret = Some(self.clone());
+            let ret = self.clone();
             self.indices = IndexSet::new();
-            ret
+            Box::new(ret)
         } else {
+            let size = size.to_usize().unwrap_or(usize::MAX);
             let indices = self.indices.split_off(size);
-            Some(WordListSpace {
+            Box::new(WordListSpace {
                 wordlist: self.wordlist.clone(),
                 indices,
             })
@@ -87,7 +93,13 @@ impl CandidateSpace for WordListSpace {
     }
 
     fn contains(&self, candidate: &PasswordCandidate) -> bool {
-        todo!()
+        // Provisional linear scan; the v0.4 wordlist lookup replaces this in
+        // the wordlist phases.
+        self.iter().any(|word| &word == candidate)
+    }
+
+    fn to_concrete(&self) -> ConcreteSpace {
+        ConcreteSpace::Wordlist(self.clone())
     }
 }
 
