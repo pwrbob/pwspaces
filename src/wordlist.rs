@@ -23,7 +23,7 @@
 //! words; words are limited to [`u32::MAX`] bytes.
 
 use crate::PasswordCandidate;
-use anyhow::bail;
+use anyhow::{anyhow, bail};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -32,6 +32,7 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
 };
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 
 /// Number of sorted words covered by one checkpoint offset.
@@ -61,15 +62,30 @@ pub(crate) struct SortedIndexMeta {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct WordListMeta {
-    wordlist_id: Uuid,
     /// number of elements in the wordlist
     size: usize,
     /// byte length of `list.txt` at import time, used to detect modification
     list_len: u64,
+    /// SHA-256 of the de-duplicated `list.txt`, hex
+    list_hash: String,
+    /// SHA-256 of the input file before de-duplication, hex
+    source_hash: String,
+    /// number of duplicate entries removed at import
+    removed_duplicates: usize,
     /// map of `N` to `word_index-<N>.bin`
     word_index_files: HashMap<usize, PathBuf>,
     /// sorted index files, if the sorted list could be built
     sorted: Option<SortedIndexMeta>,
+}
+
+/// The result of building the sorted index, including de-duplication details.
+pub(crate) struct SortedBuild {
+    meta: SortedIndexMeta,
+    /// temporary file holding the de-duplicated list, if duplicates were found
+    deduped_list: Option<PathBuf>,
+    source_hash: [u8; 32],
+    list_hash: [u8; 32],
+    removed_duplicates: usize,
 }
 
 /// Represents a wordlist with accompanying metadata.
@@ -96,9 +112,37 @@ impl WordList {
         Ok(wordlist)
     }
 
-    /// UUID assigned to this wordlist at import time.
+    /// Identity of this wordlist, derived from the SHA-256 of its de-duplicated
+    /// content. Re-importing the same content yields the same id.
     pub fn wordlist_id(&self) -> Uuid {
-        self.meta.wordlist_id
+        uuid_from_hash(&self.meta.list_hash)
+    }
+
+    /// SHA-256 of the de-duplicated `list.txt`, lowercase hex.
+    pub fn list_hash(&self) -> &str {
+        &self.meta.list_hash
+    }
+
+    /// SHA-256 of the input file before de-duplication, lowercase hex.
+    pub fn source_hash(&self) -> &str {
+        &self.meta.source_hash
+    }
+
+    /// Number of duplicate entries removed at import.
+    pub fn removed_duplicates(&self) -> usize {
+        self.meta.removed_duplicates
+    }
+
+    /// Recompute the canonical SHA-256 of `list.txt` and compare it with the
+    /// recorded hash. This reads the whole file, so it is not part of
+    /// [`WordList::load`].
+    pub fn verify_hash(&self) -> anyhow::Result<()> {
+        let path = self.basedir.join("list.txt");
+        let actual = sha256_canonical_file(&path)?;
+        if hex::encode(actual) != self.meta.list_hash {
+            bail!("wordlist content does not match the recorded hash");
+        }
+        Ok(())
     }
 
     /// Number of words in the wordlist.
@@ -121,6 +165,8 @@ impl WordList {
     /// `mtime` is deliberately not compared: without logging there is no way to
     /// report a same-length modification, so it is treated as unchanged.
     fn validate(&self) -> anyhow::Result<()> {
+        parse_hash(&self.meta.list_hash)?;
+        parse_hash(&self.meta.source_hash)?;
         let list_path = self.basedir.join("list.txt");
         let list_len = metadata(&list_path)?.len();
         if list_len != self.meta.list_len {
@@ -196,27 +242,29 @@ impl WordList {
         let index_path = basedir.join(&index_name);
         // The sorted pass also de-duplicates: if the list contained duplicate
         // words, it writes a de-duplicated list in first-occurrence order.
-        let (sorted, deduped_list) = create_sorted_list(&list_path, &basedir, SORTED_CHECKPOINT)?;
-        if let Some(deduped) = deduped_list {
+        let build = create_sorted_list(&list_path, &basedir, SORTED_CHECKPOINT)?;
+        if let Some(deduped) = &build.deduped_list {
             std::fs::rename(deduped, &list_path)?;
         }
         let size = create_index(&list_path, &index_path, n)?;
         if size > u32::MAX as usize {
             bail!("wordlist has more than u32::MAX words");
         }
-        if size != sorted.unique_words {
+        if size != build.meta.unique_words {
             bail!(
                 "internal error: {size} words in the list but {} in the sorted index",
-                sorted.unique_words
+                build.meta.unique_words
             );
         }
         let list_len = metadata(&list_path)?.len();
         let meta = WordListMeta {
-            wordlist_id: Uuid::new_v4(),
             size,
             list_len,
+            list_hash: hex::encode(build.list_hash),
+            source_hash: hex::encode(build.source_hash),
+            removed_duplicates: build.removed_duplicates,
             word_index_files: HashMap::from([(n, index_name)]),
-            sorted: Some(sorted),
+            sorted: Some(build.meta),
         };
         let meta_path = basedir.join("meta.json");
         let writer = BufWriter::new(File::create(&meta_path)?);
@@ -419,6 +467,48 @@ fn expected_index_entries(size: usize, n: usize) -> u64 {
     }
 }
 
+/// SHA-256 of a file's words in canonical form: each word followed by a single
+/// newline, independent of the input's trailing-newline convention.
+fn sha256_canonical_file(path: &Path) -> anyhow::Result<[u8; 32]> {
+    let mut f = BufReader::new(File::open(path)?);
+    let mut hasher = Sha256::new();
+    let mut buf = Vec::new();
+    loop {
+        buf.clear();
+        if f.read_until(b'\n', &mut buf)? == 0 {
+            break;
+        }
+        let mut l = buf.len();
+        if l > 0 && buf[l - 1] == b'\n' {
+            l -= 1;
+        }
+        hasher.update(&buf[..l]);
+        hasher.update(b"\n");
+    }
+    Ok(hasher.finalize().into())
+}
+
+/// Parse a lowercase SHA-256 hex string.
+fn parse_hash(hex_hash: &str) -> anyhow::Result<[u8; 32]> {
+    let mut out = [0u8; 32];
+    hex::decode_to_slice(hex_hash, &mut out)
+        .map_err(|_| anyhow!("invalid SHA-256 hex string: {hex_hash:?}"))?;
+    Ok(out)
+}
+
+/// Derive the wordlist identity from its content hash.
+///
+/// The first 16 bytes of the SHA-256 become a UUID with version 8 (custom) and
+/// the RFC 4122 variant set.
+fn uuid_from_hash(hex_hash: &str) -> Uuid {
+    let hash = parse_hash(hex_hash).expect("list hash is validated on load");
+    let mut bytes = [0u8; 16];
+    bytes.copy_from_slice(&hash[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x80;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Uuid::from_bytes(bytes)
+}
+
 /// Streaming iterator over a range of words in a wordlist file.
 ///
 /// Opens the file once and reads words sequentially, yielding one at a time.
@@ -483,7 +573,7 @@ pub fn create_index(wordlist: &Path, indexfile: &Path, n: usize) -> anyhow::Resu
     Ok(word_index)
 }
 
-/// Create the sorted index files in `basedir` and return their metadata.
+/// Create the sorted index files in `basedir` and return the build result.
 ///
 /// Words are read into a single arena buffer with one small entry per word and
 /// sorted by their bytes. Duplicate words keep the first occurrence; if any
@@ -492,11 +582,14 @@ pub fn create_index(wordlist: &Path, indexfile: &Path, n: usize) -> anyhow::Resu
 /// `list.txt` with it. The output is `sorted.txt` (words, newline-delimited),
 /// `sorted_indices.bin` (`u32` original indices) and `sorted_offsets_<K>.bin`
 /// (sparse `u64` offsets every `checkpoint` words).
+///
+/// The SHA-256 of the input bytes and of the final list are computed in the
+/// same pass.
 pub(crate) fn create_sorted_list(
     wordlist: &Path,
     basedir: &Path,
     checkpoint: usize,
-) -> anyhow::Result<(SortedIndexMeta, Option<PathBuf>)> {
+) -> anyhow::Result<SortedBuild> {
     if checkpoint == 0 {
         bail!("sorted checkpoint must be positive");
     }
@@ -512,15 +605,20 @@ pub(crate) fn create_sorted_list(
     let mut entries: Vec<SortEntry> = Vec::new();
     let mut buf = Vec::new();
     let mut offset: usize = 0;
+    let mut source_hasher = Sha256::new();
+    let mut canonical_hasher = Sha256::new();
     loop {
         buf.clear();
         if f.read_until(b'\n', &mut buf)? == 0 {
             break;
         }
+        source_hasher.update(&buf);
         let mut l = buf.len();
         if l > 0 && buf[l - 1] == b'\n' {
             l -= 1;
         }
+        canonical_hasher.update(&buf[..l]);
+        canonical_hasher.update(b"\n");
         if entries.len() > u32::MAX as usize {
             bail!("wordlist has more than u32::MAX words");
         }
@@ -544,25 +642,31 @@ pub(crate) fn create_sorted_list(
     entries.sort_by(|a, b| word_cmp(&arena, a, b).then(a.orig.cmp(&b.orig)));
     let total_entries = entries.len();
     entries.dedup_by(|a, b| word_cmp(&arena, a, b) == std::cmp::Ordering::Equal);
-    let deduped_list = if entries.len() < total_entries {
+    let source_hash: [u8; 32] = source_hasher.finalize().into();
+    let removed_duplicates = total_entries - entries.len();
+    let (deduped_list, list_hash) = if removed_duplicates > 0 {
         // Write unique words in first-occurrence order, renumbering the
         // surviving entries to match the rewritten list, then restore word
         // order for the sorted files.
         let deduped_path = basedir.join(LIST_DEDUP_FILE);
         let mut out = BufWriter::new(File::create(&deduped_path)?);
+        let mut list_hasher = Sha256::new();
         entries.sort_by_key(|e| e.orig);
         for i in 0..entries.len() {
             let start = entries[i].offset;
             let len = entries[i].len as usize;
-            out.write_all(&arena[start..start + len])?;
+            let word = &arena[start..start + len];
+            out.write_all(word)?;
             out.write_all(b"\n")?;
+            list_hasher.update(word);
+            list_hasher.update(b"\n");
             entries[i].orig = i as u32;
         }
         out.flush()?;
         entries.sort_by(|a, b| word_cmp(&arena, a, b));
-        Some(deduped_path)
+        (Some(deduped_path), list_hasher.finalize().into())
     } else {
-        None
+        (None, canonical_hasher.finalize().into())
     };
 
     let words_path = basedir.join(SORTED_WORDS_FILE);
@@ -599,7 +703,13 @@ pub(crate) fn create_sorted_list(
         indices_len: 4 * entries.len() as u64,
         offsets_len: 8 * blocks as u64,
     };
-    Ok((meta, deduped_list))
+    Ok(SortedBuild {
+        meta,
+        deduped_list,
+        source_hash,
+        list_hash,
+        removed_duplicates,
+    })
 }
 
 /// Streaming iterator over the sorted word list.
@@ -791,10 +901,13 @@ mod test {
             .split(|&b| b == b'\n')
             .filter(|s| !s.is_empty())
             .count();
+        let hash = hex::encode(sha256_canonical_file(&wordlist).unwrap());
         let meta = WordListMeta {
-            wordlist_id: Uuid::new_v4(),
             size,
             list_len: contents.len() as u64,
+            list_hash: hash.clone(),
+            source_hash: hash,
+            removed_duplicates: 0,
             word_index_files: HashMap::new(),
             sorted: None,
         };
@@ -1122,5 +1235,64 @@ mod test {
         let tempdir = tempfile::tempdir().unwrap();
         std::fs::write(tempdir.path().join("list.txt"), b"one\ntwo").unwrap();
         assert!(WordList::load(tempdir.path().to_path_buf()).is_err());
+    }
+
+    #[test]
+    fn test_import_records_hashes_after_dedup() {
+        let (dir, wl) = _import_wordlist(b"b\na\nb\na\nc\n");
+        assert_eq!(wl.len(), 3);
+        assert_eq!(wl.removed_duplicates(), 2);
+        assert_ne!(wl.source_hash(), wl.list_hash());
+        let list_path = dir.path().join("list.txt");
+        assert_eq!(
+            wl.list_hash(),
+            hex::encode(sha256_canonical_file(&list_path).unwrap())
+        );
+        let source_hash = hex::encode(Sha256::digest(b"b\na\nb\na\nc\n"));
+        assert_eq!(wl.source_hash(), source_hash);
+        wl.verify_hash().unwrap();
+    }
+
+    #[test]
+    fn test_import_without_duplicates_has_equal_hashes() {
+        let (_dir, wl) = _import_wordlist(b"one\ntwo\nthree\n");
+        assert_eq!(wl.removed_duplicates(), 0);
+        assert_eq!(wl.source_hash(), wl.list_hash());
+        wl.verify_hash().unwrap();
+    }
+
+    #[test]
+    fn test_wordlist_id_is_content_derived() {
+        let (_dir1, wl1) = _import_wordlist(b"one\ntwo\nthree");
+        let (_dir2, wl2) = _import_wordlist(b"one\ntwo\nthree");
+        assert_eq!(wl1.wordlist_id(), wl2.wordlist_id());
+
+        let (_dir3, wl3) = _import_wordlist(b"one\ntwo\nfour");
+        assert_ne!(wl1.wordlist_id(), wl3.wordlist_id());
+
+        // Identity is derived from the de-duplicated content, so duplicate
+        // entries do not change it.
+        let (_dir4, wl4) = _import_wordlist(b"one\ntwo\nthree\ntwo");
+        assert_eq!(wl1.wordlist_id(), wl4.wordlist_id());
+    }
+
+    #[test]
+    fn test_verify_hash_detects_same_length_change() {
+        let (dir, _wl) = _import_wordlist(b"abcd\n");
+        std::fs::write(dir.path().join("list.txt"), b"abce\n").unwrap();
+        // Same length, so load accepts it; only the explicit check notices.
+        let wl = WordList::load(dir.path().to_path_buf()).unwrap();
+        assert!(wl.verify_hash().is_err());
+    }
+
+    #[test]
+    fn test_load_rejects_invalid_hash_metadata() {
+        let (dir, _wl) = _import_wordlist(b"one\ntwo\n");
+        let meta_path = dir.path().join("meta.json");
+        let mut meta: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&meta_path).unwrap()).unwrap();
+        meta["list_hash"] = serde_json::Value::String("not-a-hash".to_string());
+        std::fs::write(&meta_path, serde_json::to_vec(&meta).unwrap()).unwrap();
+        assert!(WordList::load(dir.path().to_path_buf()).is_err());
     }
 }
