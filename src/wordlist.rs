@@ -23,6 +23,7 @@
 //! words; words are limited to [`u32::MAX`] bytes.
 
 use crate::PasswordCandidate;
+use crate::bloom::Bloom;
 use anyhow::{anyhow, bail};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -40,6 +41,8 @@ const SORTED_CHECKPOINT: usize = 128;
 const SORTED_WORDS_FILE: &str = "sorted.txt";
 const SORTED_INDICES_FILE: &str = "sorted_indices.bin";
 const SORTED_OFFSETS_PREFIX: &str = "sorted_offsets_";
+/// Persisted bloom filter file.
+const BLOOM_FILE: &str = "bloom.bin";
 /// Temporary file holding the de-duplicated list before it replaces `list.txt`.
 const LIST_DEDUP_FILE: &str = "list.txt.dedup.tmp";
 
@@ -433,6 +436,31 @@ impl WordList {
             indices,
             remaining: sorted.unique_words,
         }))
+    }
+
+    /// The wordlist's bloom filter, loaded from `bloom.bin` and built and
+    /// persisted first if absent, stale or unreadable.
+    ///
+    /// Built lazily, at most once: wordlists never used as a coverage never pay
+    /// for one. A failed or truncated file is rebuilt; the write goes to a
+    /// temporary file first and is renamed into place.
+    pub fn bloom(&self) -> anyhow::Result<Bloom> {
+        let n = self.len() as u64;
+        let path = self.basedir.join(BLOOM_FILE);
+        if let Ok(data) = std::fs::read(&path)
+            && let Some(bloom) = Bloom::decode(&data, n)
+        {
+            return Ok(bloom);
+        }
+        let (num_bits, num_hashes) = Bloom::optimal_params(n);
+        let mut bloom = Bloom::empty(num_bits, num_hashes);
+        for word in self.stream_candidates(0..self.len())? {
+            bloom.insert(&word);
+        }
+        let tmp = self.basedir.join(format!("{BLOOM_FILE}.tmp"));
+        std::fs::write(&tmp, bloom.encode(n))?;
+        std::fs::rename(&tmp, &path)?;
+        Ok(bloom)
     }
 
     /// Open a reader for exact lookups over the sorted index.
@@ -1283,6 +1311,40 @@ mod test {
         // Same length, so load accepts it; only the explicit check notices.
         let wl = WordList::load(dir.path().to_path_buf()).unwrap();
         assert!(wl.verify_hash().is_err());
+    }
+
+    #[test]
+    fn test_bloom_contains_all_words_and_persists() {
+        let (dir, wl) = _import_wordlist(b"one\ntwo\nthree");
+        let bloom = wl.bloom().unwrap();
+        for word in [&b"one"[..], &b"two"[..], &b"three"[..]] {
+            assert!(bloom.contains(word));
+        }
+        let path = dir.path().join(BLOOM_FILE);
+        assert!(path.exists());
+        // A second call loads the persisted filter.
+        let again = wl.bloom().unwrap();
+        assert_eq!(again, bloom);
+    }
+
+    #[test]
+    fn test_corrupt_bloom_is_rebuilt() {
+        let (dir, wl) = _import_wordlist(b"one\ntwo");
+        let _ = wl.bloom().unwrap();
+        std::fs::write(dir.path().join(BLOOM_FILE), b"garbage").unwrap();
+        let bloom = wl.bloom().unwrap();
+        assert!(bloom.contains(b"one"));
+        assert!(bloom.contains(b"two"));
+    }
+
+    #[test]
+    fn test_bloom_for_handmade_list() {
+        let tempdir = _setup_wordlist(b"alpha\nbeta");
+        let wl = WordList::load(tempdir.path().to_path_buf()).unwrap();
+        let bloom = wl.bloom().unwrap();
+        assert!(bloom.contains(b"alpha"));
+        assert!(bloom.contains(b"beta"));
+        assert!(!bloom.contains(b"missing-word"));
     }
 
     #[test]

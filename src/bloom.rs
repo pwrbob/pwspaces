@@ -1,0 +1,225 @@
+//! Bloom filter used as a membership prefilter for wordlists.
+//!
+//! A bloom filter answers "definitely not present" or "possibly present"; a
+//! positive must be confirmed with an exact lookup. It is built over a
+//! wordlist's words and persisted next to the list, so a wordlist that is never
+//! used as a coverage never pays for one.
+//!
+//! The hash is FNV-1a with fixed offset bases and a fixed prime, not Rust's
+//! `DefaultHasher`: persisted filters need a hash that is stable across builds
+//! and runs. Two independent FNV hashes are combined by double hashing to
+//! derive the bit positions.
+
+/// File magic: "MHHF".
+const MAGIC: u32 = 0x4D48_4846;
+const VERSION: u32 = 1;
+/// Target false-positive rate: 0.1%.
+const FPR_PER_MILLE: u64 = 1;
+const MIN_BITS: u64 = 64;
+
+const FNV_OFFSET_1: u64 = 0xcbf2_9ce4_8422_2325;
+const FNV_OFFSET_2: u64 = 0x9e37_79b9_7f4a_7c15;
+const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
+
+/// FNV-1a 64-bit with a configurable offset basis.
+fn fnv1a(bytes: &[u8], offset: u64) -> u64 {
+    let mut hash = offset;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(FNV_PRIME);
+    }
+    hash
+}
+
+/// Bit positions for `word`: two FNV-1a hashes combined by double hashing.
+fn positions(word: &[u8], num_bits: u64, num_hashes: u32) -> impl Iterator<Item = usize> {
+    let h1 = fnv1a(word, FNV_OFFSET_1);
+    let h2 = fnv1a(word, FNV_OFFSET_2);
+    (0..num_hashes)
+        .map(move |i| (h1.wrapping_add((i as u64).wrapping_mul(h2)) % num_bits) as usize)
+}
+
+/// A bloom filter over a wordlist's words.
+///
+/// False positives are possible (target 0.1%), false negatives are not. The
+/// filter is a prefilter: confirm positives with an exact lookup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Bloom {
+    num_bits: u64,
+    num_hashes: u32,
+    bits: Vec<u64>,
+}
+
+impl Bloom {
+    /// Optimal `(num_bits, num_hashes)` for `n` words at the target rate.
+    pub(crate) fn optimal_params(n: u64) -> (u64, u32) {
+        let p = FPR_PER_MILLE as f64 / 1000.0;
+        let ln2 = 2f64.ln();
+        let m = (-(n as f64) * p.ln() / (ln2 * ln2)).ceil();
+        let m = if m.is_finite() && m > MIN_BITS as f64 {
+            m as u64
+        } else {
+            MIN_BITS
+        };
+        let k = ((m as f64 / n.max(1) as f64) * ln2).round();
+        let k = if k.is_finite() && k >= 1.0 { k as u32 } else { 1 };
+        (m, k)
+    }
+
+    /// An empty filter with the given parameters.
+    pub(crate) fn empty(num_bits: u64, num_hashes: u32) -> Bloom {
+        let words = num_bits.div_ceil(64);
+        Bloom {
+            num_bits,
+            num_hashes,
+            bits: vec![0u64; words as usize],
+        }
+    }
+
+    pub fn num_bits(&self) -> u64 {
+        self.num_bits
+    }
+
+    pub fn num_hashes(&self) -> u32 {
+        self.num_hashes
+    }
+
+    /// Record `word` in the filter.
+    pub(crate) fn insert(&mut self, word: &[u8]) {
+        for pos in positions(word, self.num_bits, self.num_hashes) {
+            self.bits[pos / 64] |= 1u64 << (pos % 64);
+        }
+    }
+
+    /// Whether `word` may be present. `false` means definitely absent.
+    pub fn contains(&self, word: &[u8]) -> bool {
+        positions(word, self.num_bits, self.num_hashes)
+            .all(|pos| self.bits[pos / 64] & (1u64 << (pos % 64)) != 0)
+    }
+
+    /// Serialize to the persisted format.
+    pub(crate) fn encode(&self, num_words: u64) -> Vec<u8> {
+        let mut out = Vec::with_capacity(28 + self.bits.len() * 8);
+        out.extend_from_slice(&MAGIC.to_be_bytes());
+        out.extend_from_slice(&VERSION.to_be_bytes());
+        out.extend_from_slice(&num_words.to_be_bytes());
+        out.extend_from_slice(&self.num_bits.to_be_bytes());
+        out.extend_from_slice(&self.num_hashes.to_be_bytes());
+        for word in &self.bits {
+            out.extend_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+
+    /// Decode a serialized filter. Returns `None` unless the header matches and
+    /// the filter was built for `expected_words` words.
+    pub(crate) fn decode(data: &[u8], expected_words: u64) -> Option<Bloom> {
+        if data.len() < 28 {
+            return None;
+        }
+        let magic = u32::from_be_bytes(data[0..4].try_into().ok()?);
+        let version = u32::from_be_bytes(data[4..8].try_into().ok()?);
+        let num_words = u64::from_be_bytes(data[8..16].try_into().ok()?);
+        let num_bits = u64::from_be_bytes(data[16..24].try_into().ok()?);
+        let num_hashes = u32::from_be_bytes(data[24..28].try_into().ok()?);
+        if magic != MAGIC || version != VERSION || num_words != expected_words {
+            return None;
+        }
+        if num_bits < MIN_BITS || num_hashes == 0 {
+            return None;
+        }
+        let words = num_bits.div_ceil(64);
+        if data.len() as u64 != 28 + words * 8 {
+            return None;
+        }
+        let bits = data[28..]
+            .chunks_exact(8)
+            .map(|c| u64::from_be_bytes(c.try_into().expect("chunks_exact(8)")))
+            .collect();
+        Some(Bloom {
+            num_bits,
+            num_hashes,
+            bits,
+        })
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    fn build(words: &[&[u8]]) -> Bloom {
+        let (m, k) = Bloom::optimal_params(words.len() as u64);
+        let mut bloom = Bloom::empty(m, k);
+        for word in words {
+            bloom.insert(word);
+        }
+        bloom
+    }
+
+    #[test]
+    fn test_no_false_negatives() {
+        let words: Vec<&[u8]> = vec![b"password", b"admin", b"root", b"letmein"];
+        let bloom = build(&words);
+        for word in &words {
+            assert!(bloom.contains(word), "inserted word must be present");
+        }
+        assert!(!bloom.contains(b"definitely-not-there-12345"));
+    }
+
+    #[test]
+    fn test_empty_filter() {
+        let bloom = Bloom::empty(64, 1);
+        assert!(!bloom.contains(b"anything"));
+        assert_eq!(bloom.num_bits(), 64);
+        assert_eq!(bloom.num_hashes(), 1);
+    }
+
+    #[test]
+    fn test_optimal_params() {
+        for n in [1u64, 10, 1000, 1_000_000] {
+            let (m, k) = Bloom::optimal_params(n);
+            assert!(m >= MIN_BITS);
+            assert!(m >= n);
+            assert!(k >= 1);
+        }
+    }
+
+    #[test]
+    fn test_encode_decode_roundtrip() {
+        let bloom = build(&[b"one", b"two", b"three"]);
+        let data = bloom.encode(3);
+        let back = Bloom::decode(&data, 3).unwrap();
+        assert_eq!(bloom, back);
+        assert!(back.contains(b"two"));
+    }
+
+    #[test]
+    fn test_decode_rejects_wrong_word_count() {
+        let bloom = build(&[b"one", b"two"]);
+        let data = bloom.encode(2);
+        assert!(Bloom::decode(&data, 3).is_none());
+    }
+
+    #[test]
+    fn test_decode_rejects_bad_header_and_truncation() {
+        let bloom = build(&[b"one"]);
+        let mut data = bloom.encode(1);
+        data[0] ^= 0xff;
+        assert!(Bloom::decode(&data, 1).is_none());
+
+        let mut data = bloom.encode(1);
+        data.pop();
+        assert!(Bloom::decode(&data, 1).is_none());
+
+        assert!(Bloom::decode(b"", 1).is_none());
+        assert!(Bloom::decode(&[0u8; 28], 1).is_none());
+    }
+
+    #[test]
+    fn test_deterministic_build() {
+        let a = build(&[b"alpha", b"beta"]);
+        let b = build(&[b"alpha", b"beta"]);
+        assert_eq!(a.encode(2), b.encode(2));
+    }
+}
