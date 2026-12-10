@@ -818,10 +818,11 @@ pub struct SortedIndexReader {
 impl SortedIndexReader {
     fn open(basedir: &Path, meta: &SortedIndexMeta) -> anyhow::Result<SortedIndexReader> {
         let offsets_data = std::fs::read(basedir.join(&meta.offsets))?;
-        let offsets = offsets_data
-            .chunks_exact(8)
-            .map(|c| u64::from_be_bytes(c.try_into().expect("chunks_exact(8)")))
-            .collect();
+        let (chunks, rest) = offsets_data.as_chunks::<8>();
+        if !rest.is_empty() {
+            bail!("corrupt sorted offsets file: length is not a multiple of 8");
+        }
+        let offsets = chunks.iter().map(|c| u64::from_be_bytes(*c)).collect();
         Ok(SortedIndexReader {
             words: BufReader::new(File::open(basedir.join(&meta.words))?),
             indices: BufReader::new(File::open(basedir.join(&meta.indices))?),
@@ -1190,10 +1191,9 @@ mod test {
             b"Asdf\nBla\nQwerty\n"
         );
         let indices = std::fs::read(wl.basedir().join(SORTED_INDICES_FILE)).unwrap();
-        let indices: Vec<u32> = indices
-            .chunks_exact(4)
-            .map(|c| u32::from_be_bytes(c.try_into().unwrap()))
-            .collect();
+        let (chunks, rest) = indices.as_chunks::<4>();
+        assert!(rest.is_empty());
+        let indices: Vec<u32> = chunks.iter().map(|c| u32::from_be_bytes(*c)).collect();
         assert_eq!(indices, vec![0, 1, 2]);
     }
 

@@ -136,10 +136,11 @@ impl Bloom {
         if data.len() as u64 != 28 + words * 8 {
             return None;
         }
-        let bits = data[28..]
-            .chunks_exact(8)
-            .map(|c| u64::from_be_bytes(c.try_into().expect("chunks_exact(8)")))
-            .collect();
+        let (chunks, rest) = data[28..].as_chunks::<8>();
+        if !rest.is_empty() {
+            return None;
+        }
+        let bits = chunks.iter().map(|c| u64::from_be_bytes(*c)).collect();
         Some(Bloom {
             num_bits,
             num_hashes,
