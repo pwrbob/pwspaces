@@ -14,9 +14,13 @@
 //! | **inline** | exact sorted lookup | hash-set membership | membership predicate |
 //!
 //! Cartesian bases additionally use structural subset/disjointness analysis to
-//! skip whole members without enumerating them. A coverage that cannot be
-//! applied (for example a wordlist with no sorted index) is skipped, `degraded`
-//! is set and its index is recorded in [`DifferenceStats::skipped`].
+//! skip whole members without enumerating them.
+//!
+//! Coverages are applied exactly. The only coverage that can be skipped is a
+//! wordlist without a sorted index: it is recorded in
+//! [`DifferenceStats::skipped`], and the result is then an over-approximation
+//! (some candidates that the skipped coverage would have removed are emitted).
+//! I/O failures are returned as errors, never downgraded to skips.
 //!
 //! Containment and disjointness between the base and a coverage are discovered
 //! as a byproduct and reported in [`DifferenceStats::facts`]; callers decide
@@ -25,6 +29,7 @@
 use crate::space::{CartesianSet, CharSet};
 use crate::wordlist::SortedIndexReader;
 use crate::{CandidateSpace, ConcreteSpace, PasswordCandidate, WordListSpace};
+use anyhow::anyhow;
 use rust_decimal::Decimal;
 use std::collections::HashSet;
 use std::iter::Peekable;
@@ -60,9 +65,8 @@ pub struct DifferenceStats {
     pub base_count: Decimal,
     /// Candidates written to the sink.
     pub kept_count: Decimal,
-    /// True when some coverage could not be applied exactly and was skipped.
-    pub degraded: bool,
-    /// Indexes of coverages that were skipped.
+    /// Indexes of coverages that could not be applied because they have no
+    /// sorted index. The result is then a superset of the true difference.
     pub skipped: Vec<usize>,
     /// Containment/disjointness facts discovered as a byproduct.
     pub facts: Vec<Fact>,
@@ -136,13 +140,12 @@ enum SortedCov<'a> {
     Unsupported,
 }
 
-fn classify_sorted_cov<'a>(cov: &'a ConcreteSpace) -> SortedCov<'a> {
-    match cov {
+fn classify_sorted_cov<'a>(cov: &'a ConcreteSpace) -> anyhow::Result<SortedCov<'a>> {
+    Ok(match cov {
         ConcreteSpace::Wordlist(ws) => {
-            let sorted = match ws.wordlist().stream_sorted() {
-                Ok(Some(it)) => it,
+            let Some(sorted) = ws.wordlist().stream_sorted()? else {
                 // No sorted index: cannot merge exactly.
-                _ => return SortedCov::Unsupported,
+                return Ok(SortedCov::Unsupported);
             };
             // Restrict to the coverage's own index ranges; words are unique.
             let words = sorted.filter_map(move |r| match r {
@@ -169,7 +172,7 @@ fn classify_sorted_cov<'a>(cov: &'a ConcreteSpace) -> SortedCov<'a> {
         ConcreteSpace::Cartesian(cs) => {
             SortedCov::Predicate(Box::new(move |word: &[u8]| cs.contains_candidate(word)))
         }
-    }
+    })
 }
 
 fn wordlist_difference(
@@ -180,24 +183,20 @@ fn wordlist_difference(
     let mut stats = DifferenceStats {
         base_count: base.len(),
         kept_count: Decimal::ZERO,
-        degraded: false,
         skipped: Vec::new(),
         facts: Vec::new(),
     };
 
     let Some(sorted) = base.wordlist().stream_sorted()? else {
-        // Without a sorted index we can neither merge nor tell which duplicate
-        // would have been kept; the caller should fall back to the original
-        // space when nothing was excluded.
-        stats.degraded = true;
-        stats.kept_count = base.len();
-        return Ok(stats);
+        return Err(anyhow!(
+            "wordlist base space has no sorted index; re-import it"
+        ));
     };
 
     let mut merge_covs: Vec<MergeCov> = Vec::new();
     let mut pred_covs: Vec<PredCov> = Vec::new();
     for (idx, cov) in coverages.iter().enumerate() {
-        match classify_sorted_cov(cov) {
+        match classify_sorted_cov(cov)? {
             SortedCov::Merge(words) => merge_covs.push(MergeCov {
                 idx,
                 words,
@@ -210,10 +209,7 @@ fn wordlist_difference(
                 predicate,
                 base_hits: 0,
             }),
-            SortedCov::Unsupported => {
-                stats.skipped.push(idx);
-                stats.degraded = true;
-            }
+            SortedCov::Unsupported => stats.skipped.push(idx),
         }
     }
 
@@ -405,7 +401,6 @@ fn enumerated_difference(
     let mut stats = DifferenceStats {
         base_count: base.len(),
         kept_count: Decimal::ZERO,
-        degraded: false,
         skipped: Vec::new(),
         facts: Vec::new(),
     };
@@ -480,22 +475,18 @@ fn enumerated_difference(
                 let words: HashSet<PasswordCandidate> = iws.iter().collect();
                 pred_covs.push((i, Box::new(move |word: &[u8]| words.contains(word)), 0));
             }
-            ConcreteSpace::Wordlist(ws) => match ws.wordlist().sorted_reader() {
-                Ok(Some(reader)) => oracle_covs.push(OracleCov {
-                    idx: i,
-                    ws,
-                    reader,
-                    hits: 0,
-                }),
-                Ok(None) => {
+            ConcreteSpace::Wordlist(ws) => {
+                if let Some(reader) = ws.wordlist().sorted_reader()? {
+                    oracle_covs.push(OracleCov {
+                        idx: i,
+                        ws,
+                        reader,
+                        hits: 0,
+                    });
+                } else {
                     stats.skipped.push(i);
-                    stats.degraded = true;
                 }
-                Err(_) => {
-                    stats.skipped.push(i);
-                    stats.degraded = true;
-                }
-            },
+            }
         }
     }
 
@@ -654,7 +645,6 @@ mod test {
         );
         assert_eq!(stats.base_count, Decimal::from(3));
         assert_eq!(stats.kept_count, Decimal::from(3));
-        assert!(!stats.degraded);
         assert!(stats.facts.is_empty());
     }
 
@@ -694,7 +684,6 @@ mod test {
         assert_eq!(out, vec![b"one".to_vec(), b"three".to_vec()]);
         assert_eq!(stats.base_count, Decimal::from(4));
         assert_eq!(stats.kept_count, Decimal::from(2));
-        assert!(!stats.degraded);
     }
 
     #[test]
@@ -787,18 +776,25 @@ mod test {
         let cov = ConcreteSpace::Wordlist(full(&wl2));
         let (out, stats) = run(&base, &[cov]).unwrap();
         assert_eq!(out, vec![b"one".to_vec(), b"two".to_vec()]);
-        assert!(stats.degraded);
         assert_eq!(stats.skipped, vec![0]);
     }
 
     #[test]
-    fn test_base_without_sorted_index_degrades() {
+    fn test_base_without_sorted_index_is_an_error() {
         let (_dir, wl) = handmade(b"one\ntwo");
         let base = ConcreteSpace::Wordlist(full(&wl));
-        let (out, stats) = run(&base, &[]).unwrap();
-        assert!(out.is_empty());
-        assert!(stats.degraded);
-        assert_eq!(stats.kept_count, stats.base_count);
+        assert!(run(&base, &[]).is_err());
+    }
+
+    #[test]
+    fn test_io_error_on_coverage_sorted_files_propagates() {
+        let (_dir, wl) = import(b"one\ntwo");
+        let (_dir2, wl2) = import(b"one");
+        let base = ConcreteSpace::Wordlist(full(&wl));
+        let cov = ConcreteSpace::Wordlist(full(&wl2));
+        // Remove the coverage's sorted files after load: opening them fails.
+        std::fs::remove_file(wl2.basedir().join("sorted.txt")).unwrap();
+        assert!(run(&base, &[cov]).is_err());
     }
 
     #[test]
@@ -826,7 +822,6 @@ mod test {
         ];
         let (out, stats) = run(&base, &covs).unwrap();
         assert_eq!(out, vec![b"one".to_vec(), b"three".to_vec()]);
-        assert!(stats.degraded);
         assert_eq!(stats.skipped, vec![0]);
     }
 
@@ -859,7 +854,6 @@ mod test {
         assert_eq!(out, vec![b"a".to_vec(), b"c".to_vec()]);
         assert_eq!(stats.base_count, Decimal::from(3));
         assert_eq!(stats.kept_count, Decimal::from(2));
-        assert!(!stats.degraded);
         assert!(stats.facts.is_empty());
     }
 
@@ -971,7 +965,6 @@ d");
         let cov = ConcreteSpace::Wordlist(full(&wl));
         let (out, stats) = run(&base, &[cov]).unwrap();
         assert_eq!(out, vec![b"a".to_vec(), b"b".to_vec()]);
-        assert!(stats.degraded);
         assert_eq!(stats.skipped, vec![0]);
     }
 
@@ -1000,7 +993,6 @@ d");
         let (out, stats) = run(&base, &covs).unwrap();
         assert!(out.is_empty());
         assert_eq!(stats.kept_count, Decimal::ZERO);
-        assert!(!stats.degraded);
     }
 
     #[test]
