@@ -10,6 +10,9 @@ use super::hexbytes;
 /// handed to a worker together with an expanded rule set. The space always
 /// represents all words in its list; splitting physically divides it.
 ///
+/// Duplicate words are dropped on construction, keeping the first occurrence,
+/// so a space never yields the same candidate twice.
+///
 /// Serializes as `{"words": ["password", "admin", "$HEX[8090a0]"]}`. Bytes that
 /// are not lossless, unambiguous UTF-8 are hex-encoded using the shared
 /// [`super::hexbytes`] convention.
@@ -19,8 +22,18 @@ pub struct InlineWordListSpace {
 }
 
 impl InlineWordListSpace {
+    /// Build a space from words, dropping duplicates while keeping the first
+    /// occurrence. Inline lists are meant to be small; this uses a hash set
+    /// proportional to the number of distinct words.
     pub fn new(words: Vec<PasswordCandidate>) -> Self {
-        InlineWordListSpace { words }
+        let mut seen = std::collections::HashSet::with_capacity(words.len());
+        let mut unique = Vec::with_capacity(words.len());
+        for word in words {
+            if seen.insert(word.clone()) {
+                unique.push(word);
+            }
+        }
+        InlineWordListSpace { words: unique }
     }
 
     pub fn word_count(&self) -> usize {
@@ -175,6 +188,22 @@ mod test {
         let chunk = space.split_off(Decimal::ZERO);
         assert_eq!(chunk.len(), Decimal::from(1));
         assert_eq!(space.len(), Decimal::from(4));
+    }
+
+    #[test]
+    fn test_new_dedups_first_occurrence() {
+        let space = InlineWordListSpace::new(vec![
+            b"b".to_vec(),
+            b"a".to_vec(),
+            b"b".to_vec(),
+            b"c".to_vec(),
+            b"a".to_vec(),
+        ]);
+        assert_eq!(space.len(), Decimal::from(3));
+        assert_eq!(
+            space.iter().collect::<Vec<_>>(),
+            vec![b"b".to_vec(), b"a".to_vec(), b"c".to_vec()]
+        );
     }
 
     #[test]
