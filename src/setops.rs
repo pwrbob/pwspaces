@@ -10,8 +10,8 @@
 //! | base \ coverage | wordlist | inline | cartesian |
 //! |---|---|---|---|
 //! | **wordlist** | sorted merge over `sorted.txt` | sorted merge in memory | membership predicate |
-//! | **cartesian** | exact sorted lookup | hash-set membership | structural analysis + membership predicate |
-//! | **inline** | exact sorted lookup | hash-set membership | membership predicate |
+//! | **cartesian** | bloom prefilter + exact sorted lookup | hash-set membership | structural analysis + membership predicate |
+//! | **inline** | bloom prefilter + exact sorted lookup | hash-set membership | membership predicate |
 //!
 //! Cartesian bases additionally use structural subset/disjointness analysis to
 //! skip whole members without enumerating them.
@@ -26,6 +26,7 @@
 //! as a byproduct and reported in [`DifferenceStats::facts`]; callers decide
 //! whether to persist them.
 
+use crate::bloom::Bloom;
 use crate::space::{CartesianSet, CharSet};
 use crate::wordlist::SortedIndexReader;
 use crate::{CandidateSpace, ConcreteSpace, PasswordCandidate, WordListSpace};
@@ -327,16 +328,21 @@ fn wordlist_difference(
     Ok(stats)
 }
 
-/// A wordlist coverage checked exactly against its sorted index.
+/// A wordlist coverage checked against its sorted index, with a bloom
+/// prefilter so most negatives never reach the exact lookup.
 struct OracleCov<'a> {
     idx: usize,
     ws: &'a WordListSpace,
+    bloom: Bloom,
     reader: SortedIndexReader,
     hits: u64,
 }
 
 impl OracleCov<'_> {
     fn matches(&mut self, word: &[u8]) -> anyhow::Result<bool> {
+        if !self.bloom.contains(word) {
+            return Ok(false);
+        }
         match self.reader.find(word)? {
             Some(idx) => Ok(self.ws.indices_contain(idx)),
             None => Ok(false),
@@ -480,6 +486,7 @@ fn enumerated_difference(
                     oracle_covs.push(OracleCov {
                         idx: i,
                         ws,
+                        bloom: ws.wordlist().bloom()?,
                         reader,
                         hits: 0,
                     });
@@ -978,6 +985,18 @@ d");
         let (out, stats) = run(&base, &[]).unwrap();
         assert_eq!(out, vec![b"a".to_vec(), b"b".to_vec()]);
         assert_eq!(stats.base_count, stats.kept_count);
+    }
+
+    #[test]
+    fn test_enumerated_wordlist_coverage_uses_bloom() {
+        let (dir, wl) = import(b"a\nb\nc\nd");
+        let base = inline(&[b"a", b"b", b"c", b"d", b"e"]);
+        let cov = ConcreteSpace::Wordlist(full(&wl));
+        let (out, stats) = run(&base, &[cov]).unwrap();
+        assert_eq!(out, vec![b"e".to_vec()]);
+        assert_eq!(stats.kept_count, Decimal::ONE);
+        // The prefilter is persisted next to the coverage wordlist.
+        assert!(dir.path().join("bloom.bin").exists());
     }
 
     #[test]
