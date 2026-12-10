@@ -10,7 +10,7 @@ mod hexbytes;
 mod inline_wordlist;
 mod wordlist;
 
-pub use cartesian::CartesianSpace;
+pub use cartesian::{CartesianSet, CartesianSpace};
 pub use charset::CharSet;
 pub use inline_wordlist::InlineWordListSpace;
 pub use wordlist::WordListSpace;
