@@ -1,8 +1,16 @@
 use super::charset::CharSet;
-use crate::PasswordCandidate;
+use crate::{CandidateSpace, ConcreteSpace, PasswordCandidate};
 use anyhow::anyhow;
 use either::Either;
 use itertools::Itertools;
+use rust_decimal::{Decimal, prelude::ToPrimitive};
+use std::ops::Range;
+
+/// Round a requested split size up to a whole number of at least one, matching
+/// the at-least contract of [`CandidateSpace::split_off`].
+fn split_size(size: Decimal) -> Decimal {
+    size.max(Decimal::ONE).ceil()
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CartesianSet(Vec<CharSet>);
@@ -39,6 +47,105 @@ impl CartesianSet {
         }
         None
     }
+
+    /// Number of candidates in the product, as a decimal because it can exceed
+    /// any integer width (for example 95^10).
+    pub fn num_elements(&self) -> Decimal {
+        self.0.iter().map(|cs| Decimal::from(cs.len() as u64)).product()
+    }
+
+    /// The charsets making up the dimensions of this set.
+    pub fn charsets(&self) -> &[CharSet] {
+        &self.0
+    }
+
+    /// Check membership in O(dimensions): the candidate must have one byte per
+    /// charset and each byte must belong to the corresponding charset.
+    pub fn contains_candidate(&self, candidate: &[u8]) -> bool {
+        candidate.len() == self.0.len()
+            && candidate
+                .iter()
+                .zip(self.0.iter())
+                .all(|(b, cs)| cs.contains(b))
+    }
+
+    /// Construct the candidate at the given linear index in O(dimensions).
+    ///
+    /// The index is decomposed in mixed-radix order with the last charset
+    /// varying fastest, matching the iteration order of [`CartesianSet::iter`].
+    /// Bounds are checked in `Decimal`, so this works for spaces larger than
+    /// `usize`.
+    pub fn candidate_at_index(&self, index: usize) -> Option<PasswordCandidate> {
+        if Decimal::from(index as u64) >= self.num_elements() {
+            return None;
+        }
+        let mut result = Vec::with_capacity(self.0.len());
+        let mut remaining = index;
+        for cs in self.0.iter().rev() {
+            let len = cs.len();
+            let digit = remaining % len;
+            remaining /= len;
+            result.push(cs.get_alph_bytes()[digit]);
+        }
+        result.reverse();
+        Some(result)
+    }
+
+    /// Smallest chunk of at least `size` that a single proper split can produce.
+    ///
+    /// A split cuts one charset dimension at a position `k < len`, so the chunk
+    /// is `k * rest` where `rest = total / len`. Among the feasible dimensions,
+    /// the one with the smallest resulting chunk is chosen, which minimises the
+    /// overshoot beyond `size`. Returns `None` when the whole set is not larger
+    /// than `size`.
+    fn best_split(&self, size: Decimal) -> Option<(Decimal, usize, usize)> {
+        let total = self.num_elements();
+        if total <= size {
+            return None;
+        }
+        let mut best: Option<(Decimal, usize, usize)> = None;
+        for (i, cs) in self.0.iter().enumerate() {
+            let len = cs.len();
+            if len < 2 {
+                continue;
+            }
+            let rest = total / Decimal::from(len as u64);
+            let k = (size / rest)
+                .ceil()
+                .to_u128()
+                .unwrap_or(u128::MAX)
+                .min(usize::MAX as u128) as usize;
+            if k == 0 || k >= len {
+                continue;
+            }
+            let chunk = Decimal::from(k as u64) * rest;
+            if chunk < size {
+                continue;
+            }
+            if best.as_ref().map_or(true, |(b, _, _)| chunk < *b) {
+                best = Some((chunk, i, k));
+            }
+        }
+        best
+    }
+
+    /// Smallest chunk of at least `size` achievable by a proper split, without
+    /// mutating the set. Returns `None` if no proper split exists.
+    pub fn min_chunk(&self, size: Decimal) -> Option<Decimal> {
+        self.best_split(split_size(size)).map(|(chunk, _, _)| chunk)
+    }
+
+    /// Split off at least `size` candidates, leaving the complement in `self`.
+    ///
+    /// Returns `None` when no proper split exists: the set cannot be cut into a
+    /// piece smaller than the whole, so the caller must take everything.
+    pub fn split_off(&mut self, size: Decimal) -> Option<CartesianSet> {
+        let (_, i, k) = self.best_split(split_size(size))?;
+        let head = self.0[i].split_off(k);
+        let mut chunk = self.0.clone();
+        chunk[i] = head;
+        Some(CartesianSet(chunk))
+    }
 }
 
 #[derive(Debug, Clone, Eq)]
@@ -65,7 +172,7 @@ impl CartesianSpace {
         CartesianSpace::Set(CartesianSet::from(charsets))
     }
 
-    pub fn from_sets(sets: &Vec<CartesianSet>) -> anyhow::Result<CartesianSpace> {
+    pub fn from_sets(sets: &[CartesianSet]) -> anyhow::Result<CartesianSpace> {
         match sets.len() {
             0 => Err(anyhow!("no sets given")),
             1 => Ok(CartesianSpace::Set(sets[0].clone())),
@@ -76,7 +183,7 @@ impl CartesianSpace {
                         return Err(anyhow!("given sets don't all have the same length!"));
                     }
                 }
-                Ok(CartesianSpace::Union(sets.clone()))
+                Ok(CartesianSpace::Union(sets.to_vec()))
             }
         }
     }
@@ -113,7 +220,7 @@ impl CartesianSpace {
                 Self::Union(sets) => {
                     changed = false;
                     // Union([A, B], [A, C]) => Set([A, D])
-                    'outer: for i in 0..sets.len() - 1 {
+                    'outer: for i in 0..sets.len().saturating_sub(1) {
                         for j in i + 1..sets.len() {
                             // try to merge two sets into one
                             if let Some(newset) = sets[i].merge(&sets[j]) {
@@ -132,6 +239,148 @@ impl CartesianSpace {
                 *self = Self::Set(x[0].clone());
             }
         }
+    }
+}
+
+impl CandidateSpace for CartesianSpace {
+    fn iter(&self) -> Box<dyn Iterator<Item = PasswordCandidate> + '_> {
+        Box::new(self.iter_candidates())
+    }
+
+    fn get_range(&self, range: Range<usize>) -> Option<Vec<PasswordCandidate>> {
+        let mut result = Vec::new();
+        match self {
+            Self::Set(set) => {
+                let total = set.num_elements();
+                for i in range.start..range.end {
+                    if Decimal::from(i as u64) >= total {
+                        break;
+                    }
+                    result.push(set.candidate_at_index(i)?);
+                }
+            }
+            Self::Union(sets) => {
+                let total: Decimal = sets.iter().map(|s| s.num_elements()).sum();
+                for i in range.start..range.end {
+                    if Decimal::from(i as u64) >= total {
+                        break;
+                    }
+                    let mut offset = Decimal::ZERO;
+                    let mut found = false;
+                    for set in sets {
+                        let len = set.num_elements();
+                        if Decimal::from(i as u64) < offset + len {
+                            // offset <= i, so it is representable as usize
+                            let local = i - offset.to_usize().unwrap_or(usize::MAX);
+                            result.push(set.candidate_at_index(local)?);
+                            found = true;
+                            break;
+                        }
+                        offset += len;
+                    }
+                    if !found {
+                        return None;
+                    }
+                }
+            }
+        }
+        Some(result)
+    }
+
+    fn len(&self) -> Decimal {
+        match self {
+            Self::Set(set) => set.num_elements(),
+            Self::Union(sets) => sets.iter().map(|s| s.num_elements()).sum(),
+        }
+    }
+
+    fn split_off(&mut self, size: Decimal) -> Box<dyn CandidateSpace> {
+        let need = split_size(size);
+        // Take ownership so the replacement of `self` does not conflict with
+        // the borrows used to compute the split.
+        let this = std::mem::replace(self, Self::Union(Vec::new()));
+        let (chunk, rest): (Box<dyn CandidateSpace>, Self) = match this {
+            Self::Set(mut set) => {
+                let total = set.num_elements();
+                if total == Decimal::ZERO {
+                    (Box::new(Self::Union(Vec::new())), Self::Union(Vec::new()))
+                } else if total <= need {
+                    (Box::new(Self::Set(set)), Self::Union(Vec::new()))
+                } else {
+                    match set.split_off(need) {
+                        Some(chunk) => (Box::new(Self::Set(chunk)), Self::Set(set)),
+                        None => (Box::new(Self::Set(set)), Self::Union(Vec::new())),
+                    }
+                }
+            }
+            Self::Union(mut sets) => {
+                let total: Decimal = sets.iter().map(|s| s.num_elements()).sum();
+                if total == Decimal::ZERO {
+                    return Box::new(Self::Union(Vec::new()));
+                }
+                if total <= need {
+                    (Box::new(Self::Union(sets)), Self::Union(Vec::new()))
+                } else {
+                    // Pick the member that yields the smallest chunk of at least
+                    // `need`; ties keep the earlier member.
+                    let mut best: Option<(Decimal, usize)> = None;
+                    for (idx, set) in sets.iter().enumerate() {
+                        let len = set.num_elements();
+                        if len < need {
+                            continue;
+                        }
+                        let chunk = if len == need {
+                            len
+                        } else {
+                            set.min_chunk(need).unwrap_or(len)
+                        };
+                        if best.as_ref().map_or(true, |(b, _)| chunk < *b) {
+                            best = Some((chunk, idx));
+                        }
+                    }
+                    match best {
+                        Some((_, idx)) => {
+                            let mut set = sets.remove(idx);
+                            let len = set.num_elements();
+                            let chunk = if len == need {
+                                Self::Set(set)
+                            } else {
+                                match set.split_off(need) {
+                                    Some(part) => {
+                                        sets.insert(idx, set);
+                                        Self::Set(part)
+                                    }
+                                    None => Self::Set(set),
+                                }
+                            };
+                            let rest = match sets.len() {
+                                0 => Self::Union(Vec::new()),
+                                1 => Self::Set(sets.remove(0)),
+                                _ => Self::Union(sets),
+                            };
+                            (Box::new(chunk), rest)
+                        }
+                        None => (
+                            Box::new(Self::Union(sets)),
+                            Self::Union(Vec::new()),
+                        ),
+                    }
+                }
+            }
+        };
+        *self = rest;
+        chunk
+    }
+
+    fn contains(&self, candidate: &PasswordCandidate) -> bool {
+        match self {
+            Self::Set(set) => set.contains_candidate(candidate),
+            Self::Union(sets) => sets.iter().any(|s| s.contains_candidate(candidate)),
+        }
+    }
+
+    fn to_concrete(&self) -> ConcreteSpace {
+        ConcreteSpace::Cartesian(self.clone())
     }
 }
 
@@ -328,4 +577,125 @@ mod test {
     //     let s2 = Cartesian::from_sets(&vec![CartesianSet::from(&[CharSet::AllPrintable, CharSet::AllPrintable])]);
     //     assert_eq!(s1, s2);
     // }
+
+    #[test]
+    fn test_split_off_set_picks_smallest_overshoot() {
+        // 10 * 10 * 26 = 2600; splitting the first two dimensions costs 260,
+        // splitting the last one costs 2 * 100 = 200, so that one is chosen.
+        let mut s = CartesianSpace::from_charsets(&[CharSet::Digits, CharSet::Digits, CharSet::Upper]);
+        let chunk = s.split_off(Decimal::from(150));
+        assert_eq!(chunk.len(), Decimal::from(200));
+        assert_eq!(s.len(), Decimal::from(2400));
+    }
+
+    #[test]
+    fn test_split_off_set_without_proper_split_takes_all() {
+        // 2 * 2 = 4; a proper split can only yield 2, so 3 requires everything.
+        let mut s = CartesianSpace::from_charsets(&[
+            CharSet::custom_str("ab"),
+            CharSet::custom_str("cd"),
+        ]);
+        let chunk = s.split_off(Decimal::from(3));
+        assert_eq!(chunk.len(), Decimal::from(4));
+        assert!(s.is_empty());
+    }
+
+    #[test]
+    fn test_split_off_zero_size_takes_at_least_one() {
+        let mut s = CartesianSpace::from_charsets(&[CharSet::Upper, CharSet::Upper]);
+        let chunk = s.split_off(Decimal::ZERO);
+        assert!(chunk.len() >= Decimal::ONE);
+        assert_eq!(chunk.len() + s.len(), Decimal::from(676));
+    }
+
+    #[test]
+    fn test_split_off_empty_space() {
+        let mut s = CartesianSpace::from_charsets(&[CharSet::custom(Vec::<u8>::new())]);
+        assert!(s.is_empty());
+        let chunk = s.split_off(Decimal::from(5));
+        assert!(chunk.is_empty());
+        assert!(s.is_empty());
+    }
+
+    #[test]
+    fn test_split_off_union_picks_best_member() {
+        let mut s = CartesianSpace::from_sets(&[
+            CartesianSet::from(&[CharSet::Upper]),
+            CartesianSet::from(&[CharSet::Lower]),
+        ])
+        .unwrap();
+        let chunk = s.split_off(Decimal::from(10));
+        assert_eq!(chunk.len(), Decimal::from(10));
+        assert_eq!(s.len(), Decimal::from(42));
+        let expected: Vec<_> = CharSet::Upper.iter().take(10).map(|b| vec![b]).collect();
+        assert_eq!(chunk.iter().collect::<Vec<_>>(), expected);
+    }
+
+    #[test]
+    fn test_split_off_union_without_member_large_enough_takes_whole_union() {
+        let mut s = CartesianSpace::from_sets(&[
+            CartesianSet::from(&[CharSet::custom_str("ab")]),
+            CartesianSet::from(&[CharSet::custom_str("cde")]),
+        ])
+        .unwrap();
+        let chunk = s.split_off(Decimal::from(4));
+        assert_eq!(chunk.len(), Decimal::from(5));
+        assert!(s.is_empty());
+    }
+
+    #[test]
+    fn test_split_off_union_covers_space_without_overlap() {
+        let mut s = CartesianSpace::from_sets(&[
+            CartesianSet::from(&[CharSet::Upper]),
+            CartesianSet::from(&[CharSet::Lower]),
+        ])
+        .unwrap();
+        let mut candidates = Vec::new();
+        while !s.is_empty() {
+            let chunk = s.split_off(Decimal::from(10));
+            assert!(!chunk.is_empty());
+            candidates.extend(chunk.iter());
+        }
+        assert_eq!(candidates.len(), 52);
+        let mut distinct = candidates.clone();
+        distinct.sort();
+        distinct.dedup();
+        assert_eq!(distinct.len(), 52);
+    }
+
+    #[test]
+    fn test_candidate_at_index_matches_iter() {
+        let set = CartesianSet::from(&[CharSet::Upper, CharSet::Lower, CharSet::Digits]);
+        let expected: Vec<_> = set.iter().take(30).collect();
+        for (i, candidate) in expected.iter().enumerate() {
+            assert_eq!(set.candidate_at_index(i), Some(candidate.clone()));
+        }
+        assert_eq!(set.candidate_at_index(26 * 26 * 10), None);
+    }
+
+    #[test]
+    fn test_get_range_works_for_spaces_larger_than_usize() {
+        let dims = vec![CharSet::AllPrintable; 10];
+        let s = CartesianSpace::from_charsets(&dims);
+        assert!(s.len() > Decimal::from(u64::MAX));
+        let expected: Vec<_> = s.iter_candidates().take(3).collect();
+        assert_eq!(s.get_range(0..3).unwrap(), expected);
+    }
+
+    #[test]
+    fn test_contains_candidate() {
+        let s = CartesianSpace::from_charsets(&[CharSet::Upper, CharSet::Digits]);
+        assert!(s.contains(&b"A0".to_vec()));
+        assert!(s.contains(&b"Z9".to_vec()));
+        assert!(!s.contains(&b"a0".to_vec()));
+        assert!(!s.contains(&b"A!".to_vec()));
+        assert!(!s.contains(&b"A".to_vec()));
+        assert!(!s.contains(&b"A00".to_vec()));
+    }
+
+    #[test]
+    fn test_to_concrete() {
+        let s = CartesianSpace::from_charsets(&[CharSet::Digits]);
+        assert!(matches!(s.to_concrete(), ConcreteSpace::Cartesian(_)));
+    }
 }
