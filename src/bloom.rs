@@ -5,10 +5,14 @@
 //! wordlist's words and persisted next to the list, so a wordlist that is never
 //! used as a coverage never pays for one.
 //!
-//! The hash is FNV-1a with fixed offset bases and a fixed prime, not Rust's
+//! The hash is FNV-1a with fixed offset bases, from the `fnv` crate, not Rust's
 //! `DefaultHasher`: persisted filters need a hash that is stable across builds
 //! and runs. Two independent FNV hashes are combined by double hashing to
 //! derive the bit positions.
+//!
+//! The offset bases and the double-hashing scheme are part of the persisted
+//! format; changing them invalidates existing `bloom.bin` files (which are
+//! caches and are rebuilt automatically).
 
 /// File magic: "MHHF".
 const MAGIC: u32 = 0x4D48_4846;
@@ -19,16 +23,13 @@ const MIN_BITS: u64 = 64;
 
 const FNV_OFFSET_1: u64 = 0xcbf2_9ce4_8422_2325;
 const FNV_OFFSET_2: u64 = 0x9e37_79b9_7f4a_7c15;
-const FNV_PRIME: u64 = 0x0000_0100_0000_01b3;
 
-/// FNV-1a 64-bit with a configurable offset basis.
+/// FNV-1a 64-bit from the `fnv` crate, with a configurable offset basis.
 fn fnv1a(bytes: &[u8], offset: u64) -> u64 {
-    let mut hash = offset;
-    for &b in bytes {
-        hash ^= b as u64;
-        hash = hash.wrapping_mul(FNV_PRIME);
-    }
-    hash
+    use std::hash::Hasher;
+    let mut hasher = fnv::FnvHasher::with_key(offset);
+    hasher.write(bytes);
+    hasher.finish()
 }
 
 /// Bit positions for `word`: two FNV-1a hashes combined by double hashing.

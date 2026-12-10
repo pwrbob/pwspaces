@@ -6,6 +6,7 @@ edition = "2024"
 [dependencies]
 anyhow = "1.0"
 derived-deref = "2.1"
+fnv = "1.0"
 hex = "0.4"
 itertools = "0.14"
 range-set = "0.0.11"
