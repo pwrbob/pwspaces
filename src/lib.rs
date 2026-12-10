@@ -30,10 +30,20 @@ pub trait CandidateSpace: Send + Sync {
     fn is_empty(&self) -> bool {
         self.len() == Decimal::ZERO
     }
-    /// Split off a subspace sized as closely as possible to `size` elements.
+    /// Split off a subspace of at least `size` elements.
     ///
-    /// The exact contract (at most vs at least `size`) is still to be settled;
-    /// see `new/docs/decisions.md`, entry 3.
+    /// The returned space contains at least `size` candidates whenever the
+    /// remaining space does. If fewer than `size` elements remain, the whole
+    /// remaining space is returned and `self` is emptied. Elements moved into
+    /// the returned space are removed from `self`.
+    ///
+    /// Guarantees:
+    /// - splitting a non-empty space returns a non-empty space, so repeatedly
+    ///   splitting always makes progress and eventually empties the space;
+    /// - `size` is rounded up to a whole number and values below one are
+    ///   treated as one, so fractional or zero sizes never yield empty chunks;
+    /// - an implementation that cannot cut at arbitrary boundaries may return
+    ///   more than `size`.
     fn split_off(&mut self, size: Decimal) -> Box<dyn CandidateSpace>;
     /// check if the space contains the given password candidate
     fn contains(&self, candidate: &PasswordCandidate) -> bool;

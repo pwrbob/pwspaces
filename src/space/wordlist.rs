@@ -77,14 +77,22 @@ impl CandidateSpace for WordListSpace {
         Decimal::from(self.indices.len())
     }
 
+    /// Splits at a word boundary and keeps the "at least" contract of
+    /// [`CandidateSpace::split_off`]: the requested size is rounded up to a
+    /// whole number and at least one, unless fewer words remain.
     fn split_off(&mut self, size: Decimal) -> Box<dyn CandidateSpace> {
         if self.len() < size {
             let ret = self.clone();
             self.indices = IndexSet::new();
             Box::new(ret)
         } else {
-            let size = size.to_usize().unwrap_or(usize::MAX);
-            let indices = self.indices.split_off(size);
+            let take = size
+                .ceil()
+                .to_usize()
+                .unwrap_or(usize::MAX)
+                .max(1)
+                .min(self.indices.len());
+            let indices = self.indices.split_off(take);
             Box::new(WordListSpace {
                 wordlist: self.wordlist.clone(),
                 indices,
@@ -159,6 +167,86 @@ mod test {
             let b = aa.split_off(n);
             assert_eq!(aa.len(), 100 - n);
             assert_eq!(b.len(), n);
+        }
+    }
+
+    fn _test_space(n: usize) -> (tempfile::TempDir, WordListSpace) {
+        let dir = tempfile::tempdir().unwrap();
+        let src = dir.path().join("words.txt");
+        let contents: String = (0..n).map(|i| format!("w{i}\n")).collect();
+        std::fs::write(&src, contents).unwrap();
+        let wordlist = WordList::import(&src, dir.path().to_path_buf(), Some(2)).unwrap();
+        let mut indices = IndexSet::new();
+        if n > 0 {
+            indices.insert_range(0..=(n as u32 - 1));
+        }
+        (dir, WordListSpace { wordlist, indices })
+    }
+
+    #[test]
+    fn test_split_off_at_least() {
+        let (_dir, mut space) = _test_space(10);
+        let chunk = space.split_off(Decimal::from(3));
+        assert_eq!(chunk.len(), Decimal::from(3));
+        assert_eq!(space.len(), Decimal::from(7));
+        let words: Vec<_> = chunk.iter().collect();
+        assert_eq!(
+            words,
+            vec![b"w0".to_vec(), b"w1".to_vec(), b"w2".to_vec()]
+        );
+    }
+
+    #[test]
+    fn test_split_off_rounds_fractional_size_up() {
+        let (_dir, mut space) = _test_space(10);
+        let chunk = space.split_off(Decimal::new(25, 1));
+        assert_eq!(chunk.len(), Decimal::from(3));
+        assert_eq!(space.len(), Decimal::from(7));
+    }
+
+    #[test]
+    fn test_split_off_zero_size_takes_one() {
+        let (_dir, mut space) = _test_space(10);
+        let chunk = space.split_off(Decimal::ZERO);
+        assert_eq!(chunk.len(), Decimal::from(1));
+        assert_eq!(space.len(), Decimal::from(9));
+    }
+
+    #[test]
+    fn test_split_off_whole_space_when_smaller() {
+        let (_dir, mut space) = _test_space(3);
+        let chunk = space.split_off(Decimal::from(10));
+        assert_eq!(chunk.len(), Decimal::from(3));
+        assert!(space.is_empty());
+
+        let chunk = space.split_off(Decimal::from(10));
+        assert!(chunk.is_empty());
+        assert!(space.is_empty());
+    }
+
+    #[test]
+    fn test_split_off_covers_space_without_overlap() {
+        let (_dir, mut space) = _test_space(10);
+        let mut sizes = vec![];
+        let mut words = vec![];
+        while !space.is_empty() {
+            let chunk = space.split_off(Decimal::from(3));
+            assert!(!chunk.is_empty());
+            sizes.push(chunk.len());
+            words.extend(chunk.iter());
+        }
+        assert_eq!(
+            sizes,
+            vec![
+                Decimal::from(3),
+                Decimal::from(3),
+                Decimal::from(3),
+                Decimal::from(1)
+            ]
+        );
+        assert_eq!(words.len(), 10);
+        for (i, word) in words.iter().enumerate() {
+            assert_eq!(word, format!("w{i}").as_bytes());
         }
     }
 }
