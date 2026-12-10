@@ -1,6 +1,4 @@
-use crate::{
-    CandidateSpace, ConcreteSpace, PasswordCandidate, wordlist::WordList,
-};
+use crate::{CandidateSpace, ConcreteSpace, PasswordCandidate, wordlist::WordList};
 use derived_deref::{Deref, DerefMut};
 use range_set::RangeSet;
 use rust_decimal::{Decimal, prelude::ToPrimitive};
@@ -23,6 +21,11 @@ impl IndexSet {
             .iter()
             .map(|x| *x.end() as usize - *x.start() as usize + 1)
             .sum()
+    }
+
+    /// Check whether the index set contains `index`.
+    pub fn contains(&self, index: u32) -> bool {
+        self.0.as_ref().iter().any(|r| r.contains(&index))
     }
 
     /// Create a new `IndexSet` containing the given number of indices while removing them from this set.
@@ -101,9 +104,9 @@ impl CandidateSpace for WordListSpace {
     }
 
     fn contains(&self, candidate: &PasswordCandidate) -> bool {
-        // Provisional linear scan; the v0.4 wordlist lookup replaces this in
-        // the wordlist phases.
-        self.iter().any(|word| &word == candidate)
+        self.wordlist
+            .find(candidate)
+            .is_some_and(|index| self.indices.contains(index))
     }
 
     fn to_concrete(&self) -> ConcreteSpace {
