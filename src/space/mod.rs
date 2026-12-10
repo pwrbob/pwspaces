@@ -17,13 +17,15 @@ pub use wordlist::WordListSpace;
 
 use crate::{CandidateSpace, PasswordCandidate};
 use rust_decimal::Decimal;
+use serde::{Deserialize, Serialize};
 use std::ops::Range;
 
 /// An enum of all concrete [`CandidateSpace`] implementations.
 ///
 /// This serves as both the serializable representation and a runtime type
 /// that implements [`CandidateSpace`] by delegating to the inner variant.
-#[derive(Clone)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
 pub enum ConcreteSpace {
     Cartesian(CartesianSpace),
     Wordlist(WordListSpace),
@@ -80,5 +82,34 @@ impl CandidateSpace for ConcreteSpace {
 
     fn to_concrete(&self) -> ConcreteSpace {
         self.clone()
+    }
+}
+
+#[cfg(test)]
+mod test {
+    use super::*;
+
+    #[test]
+    fn test_concrete_space_json_inline_wordlist() {
+        let space = ConcreteSpace::InlineWordlist(InlineWordListSpace::new(vec![
+            b"password".to_vec(),
+            b"admin".to_vec(),
+        ]));
+        let json = serde_json::to_string(&space).unwrap();
+        assert_eq!(
+            json,
+            r#"{"type":"inline_wordlist","words":["password","admin"]}"#
+        );
+        let back: ConcreteSpace = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.iter().collect::<Vec<_>>(), space.iter().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn test_concrete_space_json_cartesian() {
+        let space = ConcreteSpace::Cartesian(CartesianSpace::from_charsets(&[CharSet::Digits]));
+        let json = serde_json::to_string(&space).unwrap();
+        assert_eq!(json, r#"{"type":"cartesian","sets":[["digits"]]}"#);
+        let back: ConcreteSpace = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.len(), Decimal::from(10));
     }
 }

@@ -193,6 +193,9 @@ impl WordList {
         let index_name = PathBuf::from(format!("word_index-{n}.bin"));
         let index_path = basedir.join(&index_name);
         let size = create_index(&list_path, &index_path, n)?;
+        if size > u32::MAX as usize {
+            bail!("wordlist has more than u32::MAX words");
+        }
         let sorted = create_sorted_list(&list_path, &basedir, SORTED_CHECKPOINT)
             .map_err(|e| anyhow!("failed to create sorted list: {e}"))
             .ok();
