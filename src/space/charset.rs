@@ -1,4 +1,5 @@
 use itertools::Itertools;
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 // define a few standard alphabets
 pub(crate) const ALPH_DIGITS: &str = "0123456789";
@@ -9,22 +10,83 @@ pub(crate) const ALPH_LOWER: &str = "abcdefghijklmnopqrstuvwxyz";
 pub(crate) const ALPH_SPECIAL: &str = " !\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~";
 pub(crate) const ALPH_ALLPRINTABLE: &str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz !\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~";
 
-fn set_eq(a: &[u8], b: &[u8]) -> bool {
-    for ai in a {
-        if !b.contains(ai) {
-            return false;
+/// Byte-membership bitset of a set of bytes (bytes are in 0..=255).
+fn membership(bytes: &[u8]) -> [u64; 4] {
+    let mut bits = [0u64; 4];
+    for &b in bytes {
+        bits[b as usize >> 6] |= 1u64 << (b & 63);
+    }
+    bits
+}
+
+/// The byte payload of a custom charset.
+///
+/// Constructed only through [`CharSet::custom`], which drops duplicates while
+/// preserving first-occurrence order. This keeps a `CharSet` a true set: its
+/// equality, length and iteration all agree.
+#[doc(hidden)]
+#[derive(Debug, Clone)]
+pub struct CustomBytes(Vec<u8>);
+
+impl CustomBytes {
+    fn new(bytes: Vec<u8>) -> CustomBytes {
+        let mut unique = Vec::with_capacity(bytes.len());
+        for b in bytes {
+            if !unique.contains(&b) {
+                unique.push(b);
+            }
+        }
+        CustomBytes(unique)
+    }
+
+    fn as_slice(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+fn is_hex_pattern(s: &str) -> bool {
+    s.len() >= 6
+        && s.starts_with("$HEX[")
+        && s.ends_with(']')
+        && s[5..s.len() - 1].chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// Serialize custom bytes as a string, using `$HEX[..]` when the bytes are not
+/// losslessly representable as UTF-8 or could be mistaken for a `$HEX` pattern.
+fn encode_bytes(bytes: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        if !is_hex_pattern(s) && !s.contains('\0') {
+            return s.to_string();
         }
     }
-    for bi in b {
-        if !a.contains(bi) {
-            return false;
+    format!("$HEX[{}]", hex::encode(bytes))
+}
+
+fn decode_bytes(s: &str) -> Vec<u8> {
+    if s.len() >= 6 && s.starts_with("$HEX[") && s.ends_with(']') {
+        if let Ok(bytes) = hex::decode(&s[5..s.len() - 1]) {
+            return bytes;
         }
     }
-    true
+    s.as_bytes().to_vec()
+}
+
+impl Serialize for CustomBytes {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&encode_bytes(self.as_slice()))
+    }
+}
+
+impl<'de> Deserialize<'de> for CustomBytes {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        Ok(CustomBytes::new(decode_bytes(&s)))
+    }
 }
 
 /// A set of characters that may be used for a certain index of a password candidate.
-#[derive(Debug, Clone, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CharSet {
     Digits,
     Upper,
@@ -33,31 +95,39 @@ pub enum CharSet {
     AllPrintable,
     HexLower,
     HexUpper,
-    /// A custom set of arbitrary bytes to be used as a charset
-    Custom(Vec<u8>),
+    /// A custom set of arbitrary bytes to be used as a charset.
+    ///
+    /// Only constructible through [`CharSet::custom`], which enforces that the
+    /// bytes are duplicate-free.
+    Custom(CustomBytes),
 }
 
+/// Compares the membership sets, so custom charsets are independent of byte
+/// order and named variants equal custom sets with the same bytes.
 impl PartialEq for CharSet {
     fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (Self::Custom(l0), x) => {
-                l0.len() == x.len() && l0.iter().all(|li| x.get_alph_bytes().contains(li))
-            }
-            (x, Self::Custom(l0)) => {
-                l0.len() == x.len() && l0.iter().all(|li| x.get_alph_bytes().contains(li))
-            }
-            _ => core::mem::discriminant(self) == core::mem::discriminant(other),
-        }
+        membership(self.get_alph_bytes()) == membership(other.get_alph_bytes())
     }
 }
 
+impl Eq for CharSet {}
+
 impl CharSet {
-    /// A custom `CharSet` based on characters of a string
-    pub fn custom_str(s: &str) -> CharSet {
-        CharSet::Custom(s.as_bytes().to_vec())
+    /// Build a custom set of bytes.
+    ///
+    /// Duplicate bytes are dropped, keeping the first occurrence, so a
+    /// `CharSet` always represents a set: equality, [`CharSet::len`] and
+    /// iteration agree on its contents.
+    pub fn custom(bytes: impl Into<Vec<u8>>) -> CharSet {
+        CharSet::Custom(CustomBytes::new(bytes.into()))
     }
 
-    fn get_alph_bytes(&self) -> &[u8] {
+    /// A custom `CharSet` based on the bytes of a string
+    pub fn custom_str(s: &str) -> CharSet {
+        CharSet::custom(s.as_bytes())
+    }
+
+    pub(crate) fn get_alph_bytes(&self) -> &[u8] {
         match self {
             CharSet::Digits => ALPH_DIGITS.as_bytes(),
             CharSet::Upper => ALPH_UPPER.as_bytes(),
@@ -66,7 +136,7 @@ impl CharSet {
             CharSet::AllPrintable => ALPH_ALLPRINTABLE.as_bytes(),
             CharSet::HexLower => ALPH_HEX_LOWER.as_bytes(),
             CharSet::HexUpper => ALPH_HEX_UPPER.as_bytes(),
-            CharSet::Custom(x) => &x[..],
+            CharSet::Custom(x) => x.as_slice(),
         }
     }
 
@@ -82,28 +152,40 @@ impl CharSet {
         self.get_alph_bytes().contains(x)
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Return a `CharSet` holding the first `size` bytes, leaving the rest in `self`.
+    ///
+    /// Both resulting sets stay duplicate-free because `self` is.
+    pub fn split_off(&mut self, size: usize) -> CharSet {
+        let mut head = self.get_alph_bytes().to_vec();
+        let tail = head.split_off(size.min(head.len()));
+        *self = CharSet::custom(tail);
+        CharSet::custom(head)
+    }
+
     /// returns the set union of the two `CharSet`s`
     pub fn union(&self, other: &CharSet) -> CharSet {
         let mut b = self.get_alph_bytes().to_vec();
         b.extend_from_slice(other.get_alph_bytes());
         let b: Vec<_> = b.into_iter().unique().collect();
-        if set_eq(ALPH_DIGITS.as_bytes(), b.as_ref()) {
-            CharSet::Digits
-        } else if set_eq(ALPH_UPPER.as_bytes(), b.as_ref()) {
-            CharSet::Upper
-        } else if set_eq(ALPH_LOWER.as_bytes(), b.as_ref()) {
-            CharSet::Lower
-        } else if set_eq(ALPH_SPECIAL.as_bytes(), b.as_ref()) {
-            CharSet::Special
-        } else if set_eq(ALPH_ALLPRINTABLE.as_bytes(), b.as_ref()) {
-            CharSet::AllPrintable
-        } else if set_eq(ALPH_HEX_LOWER.as_bytes(), b.as_ref()) {
-            CharSet::HexLower
-        } else if set_eq(ALPH_HEX_UPPER.as_bytes(), b.as_ref()) {
-            CharSet::HexUpper
-        } else {
-            CharSet::Custom(b)
+        let union = CharSet::custom(b);
+        for known in [
+            CharSet::Digits,
+            CharSet::Upper,
+            CharSet::Lower,
+            CharSet::Special,
+            CharSet::AllPrintable,
+            CharSet::HexLower,
+            CharSet::HexUpper,
+        ] {
+            if union == known {
+                return known;
+            }
         }
+        union
     }
 }
 
@@ -191,14 +273,93 @@ mod test {
         assert_eq!(CharSet::custom_str(ALPH_UPPER), CharSet::Upper);
         assert_eq!(CharSet::Upper, CharSet::custom_str(ALPH_UPPER));
         assert_eq!(
-            CharSet::Custom(vec![0, 1, 2, 3]),
-            CharSet::Custom(vec![0, 1, 2, 3])
+            CharSet::custom(vec![0, 1, 2, 3]),
+            CharSet::custom(vec![0, 1, 2, 3])
         );
         // not equal
         assert_ne!(
-            CharSet::Custom(vec![0, 1, 2, 3]),
-            CharSet::Custom(vec![0, 1, 2, 4])
+            CharSet::custom(vec![0, 1, 2, 3]),
+            CharSet::custom(vec![0, 1, 2, 4])
         );
+    }
+
+    #[test]
+    fn test_charset_equality_is_set_based() {
+        // order does not matter, and the relation is symmetric
+        let a = CharSet::custom_str("abc");
+        let b = CharSet::custom_str("cba");
+        assert_eq!(a, b);
+        assert_eq!(b, a);
+
+        // duplicates are dropped on construction, so these are the same set
+        assert_eq!(CharSet::custom_str("aab"), CharSet::custom_str("ba"));
+        assert_eq!(CharSet::custom_str("aa").len(), 1);
+        assert_eq!(
+            CharSet::custom_str("aab").iter().collect::<Vec<_>>(),
+            vec![b'a', b'b']
+        );
+    }
+
+    #[test]
+    fn test_charset_split_off() {
+        let mut set = CharSet::custom_str("abc");
+        let head = set.split_off(2);
+        assert_eq!(head, CharSet::custom_str("ab"));
+        assert_eq!(set, CharSet::custom_str("c"));
+
+        // requesting more than available moves everything
+        let mut set = CharSet::custom_str("abc");
+        let head = set.split_off(10);
+        assert_eq!(head, CharSet::custom_str("abc"));
+        assert!(set.is_empty());
+
+        // splitting at zero moves nothing
+        let mut set = CharSet::custom_str("abc");
+        let head = set.split_off(0);
+        assert!(head.is_empty());
+        assert_eq!(set, CharSet::custom_str("abc"));
+    }
+
+    #[test]
+    fn test_charset_serde_named() {
+        assert_eq!(serde_json::to_string(&CharSet::Digits).unwrap(), "\"digits\"");
+        assert_eq!(
+            serde_json::to_string(&CharSet::AllPrintable).unwrap(),
+            "\"all_printable\""
+        );
+        let back: CharSet = serde_json::from_str("\"hex_upper\"").unwrap();
+        assert_eq!(back, CharSet::HexUpper);
+    }
+
+    #[test]
+    fn test_charset_serde_custom_utf8() {
+        let set = CharSet::custom_str("abc");
+        let json = serde_json::to_string(&set).unwrap();
+        assert_eq!(json, r#"{"custom":"abc"}"#);
+        assert_eq!(serde_json::from_str::<CharSet>(&json).unwrap(), set);
+    }
+
+    #[test]
+    fn test_charset_serde_custom_binary() {
+        let set = CharSet::custom(vec![0x80, 0xff]);
+        let json = serde_json::to_string(&set).unwrap();
+        assert_eq!(json, r#"{"custom":"$HEX[80ff]"}"#);
+        assert_eq!(serde_json::from_str::<CharSet>(&json).unwrap(), set);
+    }
+
+    #[test]
+    fn test_charset_serde_custom_hex_lookalike() {
+        let set = CharSet::custom(b"$HEX[6162]".to_vec());
+        let json = serde_json::to_string(&set).unwrap();
+        assert_eq!(json, r#"{"custom":"$HEX[244845585b3631325d]"}"#);
+        assert_eq!(serde_json::from_str::<CharSet>(&json).unwrap(), set);
+    }
+
+    #[test]
+    fn test_charset_serde_dedups() {
+        let set: CharSet = serde_json::from_str(r#"{"custom":"aab"}"#).unwrap();
+        assert_eq!(set, CharSet::custom_str("ab"));
+        assert_eq!(set.len(), 2);
     }
 
     #[test]

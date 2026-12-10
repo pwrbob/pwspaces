@@ -251,12 +251,12 @@ mod test {
     fn test_cartesian_iter() {
         let s = CartesianSpace::from_sets(&vec![
             CartesianSet::from(&[
-                CharSet::Custom(vec![b'a', b'b', b'c']),
-                CharSet::Custom(vec![b'0', b'1', b'2']),
+                CharSet::custom(vec![b'a', b'b', b'c']),
+                CharSet::custom(vec![b'0', b'1', b'2']),
             ]),
             CartesianSet::from(&[
-                CharSet::Custom(vec![b'a', b'b', b'c']),
-                CharSet::Custom(vec![b'3', b'4', b'5']),
+                CharSet::custom(vec![b'a', b'b', b'c']),
+                CharSet::custom(vec![b'3', b'4', b'5']),
             ]),
         ])
         .unwrap();
@@ -290,16 +290,16 @@ mod test {
     fn test_cartesian_union_simplify() {
         let mut s = CartesianSpace::from_sets(&vec![
             CartesianSet::from(&[
-                CharSet::Custom(vec![b'a', b'b', b'c']),
-                CharSet::Custom(vec![b'0', b'1', b'2']),
+                CharSet::custom(vec![b'a', b'b', b'c']),
+                CharSet::custom(vec![b'0', b'1', b'2']),
             ]),
             CartesianSet::from(&[
-                CharSet::Custom(vec![b'a', b'b', b'c']),
-                CharSet::Custom(vec![b'3', b'4', b'5']),
+                CharSet::custom(vec![b'a', b'b', b'c']),
+                CharSet::custom(vec![b'3', b'4', b'5']),
             ]),
             CartesianSet::from(&[
-                CharSet::Custom(vec![b'a', b'b', b'c']),
-                CharSet::Custom(vec![b'6', b'7', b'8', b'9']),
+                CharSet::custom(vec![b'a', b'b', b'c']),
+                CharSet::custom(vec![b'6', b'7', b'8', b'9']),
             ]),
         ])
         .unwrap();
@@ -307,7 +307,7 @@ mod test {
         s.simplify();
 
         let s2 = CartesianSpace::from_sets(&vec![CartesianSet::from(&[
-            CharSet::Custom(vec![b'a', b'b', b'c']),
+            CharSet::custom(vec![b'a', b'b', b'c']),
             CharSet::Digits,
         ])])
         .unwrap();
