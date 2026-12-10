@@ -26,6 +26,7 @@ use crate::PasswordCandidate;
 use crate::bloom::Bloom;
 use anyhow::{anyhow, bail};
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
     collections::HashMap,
     fs::{File, metadata},
@@ -43,6 +44,8 @@ const SORTED_INDICES_FILE: &str = "sorted_indices.bin";
 const SORTED_OFFSETS_PREFIX: &str = "sorted_offsets_";
 /// Persisted bloom filter file.
 const BLOOM_FILE: &str = "bloom.bin";
+/// Counter making concurrent bloom builds use distinct temporary files.
+static BLOOM_TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// Temporary file holding the de-duplicated list before it replaces `list.txt`.
 const LIST_DEDUP_FILE: &str = "list.txt.dedup.tmp";
 
@@ -112,6 +115,12 @@ impl WordList {
         let meta: WordListMeta = serde_json::from_reader(f)?;
         let wordlist = WordList { basedir, meta };
         wordlist.validate()?;
+        // Hide the bloom build latency behind the load: if no filter exists yet,
+        // build it in the background. Errors are ignored (it is only a cache;
+        // `bloom()` rebuilds synchronously when needed).
+        if !wordlist.basedir.join(BLOOM_FILE).exists() {
+            wordlist.spawn_bloom_build();
+        }
         Ok(wordlist)
     }
 
@@ -438,6 +447,24 @@ impl WordList {
         }))
     }
 
+    /// Start building the bloom filter in a background thread, if one is not
+    /// already present. Returns the join handle so callers may wait for it;
+    /// `WordList::load` spawns this automatically and ignores the handle.
+    ///
+    /// Failures are intentionally ignored: the filter is a cache and [`bloom`]
+    /// rebuilds it synchronously when required.
+    ///
+    /// [`bloom`]: WordList::bloom
+    pub fn spawn_bloom_build(&self) -> Option<std::thread::JoinHandle<()>> {
+        let wordlist = self.clone();
+        std::thread::Builder::new()
+            .name("pwspaces-bloom".into())
+            .spawn(move || {
+                let _ = wordlist.bloom();
+            })
+            .ok()
+    }
+
     /// The wordlist's bloom filter, loaded from `bloom.bin` and built and
     /// persisted first if absent, stale or unreadable.
     ///
@@ -457,7 +484,11 @@ impl WordList {
         for word in self.stream_candidates(0..self.len())? {
             bloom.insert(&word);
         }
-        let tmp = self.basedir.join(format!("{BLOOM_FILE}.tmp"));
+        let tmp = self.basedir.join(format!(
+            "{BLOOM_FILE}.{}.{}.tmp",
+            std::process::id(),
+            BLOOM_TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+        ));
         std::fs::write(&tmp, bloom.encode(n))?;
         std::fs::rename(&tmp, &path)?;
         Ok(bloom)
@@ -1334,6 +1365,18 @@ mod test {
         std::fs::write(dir.path().join(BLOOM_FILE), b"garbage").unwrap();
         let bloom = wl.bloom().unwrap();
         assert!(bloom.contains(b"one"));
+        assert!(bloom.contains(b"two"));
+    }
+
+    #[test]
+    fn test_spawn_bloom_build() {
+        let (dir, wl) = _import_wordlist(b"one\ntwo\nthree");
+        let path = dir.path().join(BLOOM_FILE);
+        let _ = std::fs::remove_file(&path);
+        let handle = wl.spawn_bloom_build().expect("spawn thread");
+        handle.join().unwrap();
+        assert!(path.exists());
+        let bloom = wl.bloom().unwrap();
         assert!(bloom.contains(b"two"));
     }
 
