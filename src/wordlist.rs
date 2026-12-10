@@ -23,7 +23,7 @@
 //! words; words are limited to [`u32::MAX`] bytes.
 
 use crate::PasswordCandidate;
-use anyhow::{anyhow, bail};
+use anyhow::bail;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -39,6 +39,8 @@ const SORTED_CHECKPOINT: usize = 128;
 const SORTED_WORDS_FILE: &str = "sorted.txt";
 const SORTED_INDICES_FILE: &str = "sorted_indices.bin";
 const SORTED_OFFSETS_PREFIX: &str = "sorted_offsets_";
+/// Temporary file holding the de-duplicated list before it replaces `list.txt`.
+const LIST_DEDUP_FILE: &str = "list.txt.dedup.tmp";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct SortedIndexMeta {
@@ -192,20 +194,29 @@ impl WordList {
         let n = index_step.unwrap_or(5000);
         let index_name = PathBuf::from(format!("word_index-{n}.bin"));
         let index_path = basedir.join(&index_name);
+        // The sorted pass also de-duplicates: if the list contained duplicate
+        // words, it writes a de-duplicated list in first-occurrence order.
+        let (sorted, deduped_list) = create_sorted_list(&list_path, &basedir, SORTED_CHECKPOINT)?;
+        if let Some(deduped) = deduped_list {
+            std::fs::rename(deduped, &list_path)?;
+        }
         let size = create_index(&list_path, &index_path, n)?;
         if size > u32::MAX as usize {
             bail!("wordlist has more than u32::MAX words");
         }
-        let sorted = create_sorted_list(&list_path, &basedir, SORTED_CHECKPOINT)
-            .map_err(|e| anyhow!("failed to create sorted list: {e}"))
-            .ok();
+        if size != sorted.unique_words {
+            bail!(
+                "internal error: {size} words in the list but {} in the sorted index",
+                sorted.unique_words
+            );
+        }
         let list_len = metadata(&list_path)?.len();
         let meta = WordListMeta {
             wordlist_id: Uuid::new_v4(),
             size,
             list_len,
             word_index_files: HashMap::from([(n, index_name)]),
-            sorted,
+            sorted: Some(sorted),
         };
         let meta_path = basedir.join("meta.json");
         let writer = BufWriter::new(File::create(&meta_path)?);
@@ -474,16 +485,18 @@ pub fn create_index(wordlist: &Path, indexfile: &Path, n: usize) -> anyhow::Resu
 
 /// Create the sorted index files in `basedir` and return their metadata.
 ///
-/// Words are read into a single arena buffer with one small entry per word,
-/// sorted by their bytes, then de-duplicated keeping the first occurrence. The
-/// output is `sorted.txt` (words, newline-delimited), `sorted_indices.bin`
-/// (`u32` original indices) and `sorted_offsets_<K>.bin` (sparse `u64` offsets
-/// every `checkpoint` words).
+/// Words are read into a single arena buffer with one small entry per word and
+/// sorted by their bytes. Duplicate words keep the first occurrence; if any
+/// duplicates were found, the unique words are also written in first-occurrence
+/// order to a temporary file whose path is returned so the caller can replace
+/// `list.txt` with it. The output is `sorted.txt` (words, newline-delimited),
+/// `sorted_indices.bin` (`u32` original indices) and `sorted_offsets_<K>.bin`
+/// (sparse `u64` offsets every `checkpoint` words).
 pub(crate) fn create_sorted_list(
     wordlist: &Path,
     basedir: &Path,
     checkpoint: usize,
-) -> anyhow::Result<SortedIndexMeta> {
+) -> anyhow::Result<(SortedIndexMeta, Option<PathBuf>)> {
     if checkpoint == 0 {
         bail!("sorted checkpoint must be positive");
     }
@@ -523,14 +536,34 @@ pub(crate) fn create_sorted_list(
         offset += l;
     }
 
-    entries.sort_by(|a, b| {
-        arena[a.offset..a.offset + a.len as usize].cmp(&arena[b.offset..b.offset + b.len as usize])
-    });
-    // Stable sort keeps equal words in original order, so the first entry of a
-    // run of duplicates has the lowest original index.
-    entries.dedup_by(|a, b| {
-        arena[a.offset..a.offset + a.len as usize] == arena[b.offset..b.offset + b.len as usize]
-    });
+    fn word_cmp(arena: &[u8], a: &SortEntry, b: &SortEntry) -> std::cmp::Ordering {
+        arena[a.offset..a.offset + a.len as usize]
+            .cmp(&arena[b.offset..b.offset + b.len as usize])
+    }
+
+    entries.sort_by(|a, b| word_cmp(&arena, a, b).then(a.orig.cmp(&b.orig)));
+    let total_entries = entries.len();
+    entries.dedup_by(|a, b| word_cmp(&arena, a, b) == std::cmp::Ordering::Equal);
+    let deduped_list = if entries.len() < total_entries {
+        // Write unique words in first-occurrence order, renumbering the
+        // surviving entries to match the rewritten list, then restore word
+        // order for the sorted files.
+        let deduped_path = basedir.join(LIST_DEDUP_FILE);
+        let mut out = BufWriter::new(File::create(&deduped_path)?);
+        entries.sort_by_key(|e| e.orig);
+        for i in 0..entries.len() {
+            let start = entries[i].offset;
+            let len = entries[i].len as usize;
+            out.write_all(&arena[start..start + len])?;
+            out.write_all(b"\n")?;
+            entries[i].orig = i as u32;
+        }
+        out.flush()?;
+        entries.sort_by(|a, b| word_cmp(&arena, a, b));
+        Some(deduped_path)
+    } else {
+        None
+    };
 
     let words_path = basedir.join(SORTED_WORDS_FILE);
     let indices_path = basedir.join(SORTED_INDICES_FILE);
@@ -556,7 +589,7 @@ pub(crate) fn create_sorted_list(
     offsets.flush()?;
 
     let blocks = num_blocks(entries.len(), checkpoint);
-    Ok(SortedIndexMeta {
+    let meta = SortedIndexMeta {
         words: PathBuf::from(SORTED_WORDS_FILE),
         indices: PathBuf::from(SORTED_INDICES_FILE),
         offsets: PathBuf::from(offsets_name),
@@ -565,7 +598,8 @@ pub(crate) fn create_sorted_list(
         words_len: off,
         indices_len: 4 * entries.len() as u64,
         offsets_len: 8 * blocks as u64,
-    })
+    };
+    Ok((meta, deduped_list))
 }
 
 /// Streaming iterator over the sorted word list.
@@ -823,30 +857,42 @@ mod test {
     #[test]
     fn test_index_read3() {
         let tempdir = _setup_wordlist_with_index(
-            b"Asdf\nBla\nQwerty\nPassword1\nAsdf\nBla\nQwerty\nPassword1",
+            b"Aaa\nBbb\nCcc\nDdd\nEee\nFff\nGgg\nHhh",
             2,
         );
         let wl = WordList::load(tempdir.path().to_path_buf()).unwrap();
 
         let c1 = wl.load_candidates(0..4).unwrap();
         let c2 = wl.load_candidates(4..8).unwrap();
-        let expected = vec![
-            b"Asdf".to_vec(),
-            b"Bla".to_vec(),
-            b"Qwerty".to_vec(),
-            b"Password1".to_vec(),
-        ];
-        assert_eq!(c1, expected);
-        assert_eq!(c2, expected);
+        assert_eq!(
+            c1,
+            vec![
+                b"Aaa".to_vec(),
+                b"Bbb".to_vec(),
+                b"Ccc".to_vec(),
+                b"Ddd".to_vec()
+            ]
+        );
+        assert_eq!(
+            c2,
+            vec![
+                b"Eee".to_vec(),
+                b"Fff".to_vec(),
+                b"Ggg".to_vec(),
+                b"Hhh".to_vec()
+            ]
+        );
 
         let c3 = wl.load_candidates(2..6).unwrap();
-        let expected = vec![
-            b"Qwerty".to_vec(),
-            b"Password1".to_vec(),
-            b"Asdf".to_vec(),
-            b"Bla".to_vec(),
-        ];
-        assert_eq!(c3, expected);
+        assert_eq!(
+            c3,
+            vec![
+                b"Ccc".to_vec(),
+                b"Ddd".to_vec(),
+                b"Eee".to_vec(),
+                b"Fff".to_vec()
+            ]
+        );
     }
 
     #[test]
@@ -938,11 +984,17 @@ mod test {
     }
 
     #[test]
-    fn test_find_duplicate_words_returns_first_occurrence() {
-        let (_dir, wl) = _import_wordlist(b"Asdf\nBla\nAsdf\nQwerty");
+    fn test_import_dedups_duplicates() {
+        let (dir, wl) = _import_wordlist(b"Asdf\nBla\nAsdf\nQwerty");
+        // First occurrence wins:
+        assert_eq!(
+            std::fs::read(dir.path().join("list.txt")).unwrap(),
+            b"Asdf\nBla\nQwerty\n"
+        );
+        assert_eq!(wl.len(), 3);
         assert_eq!(wl.find(b"Asdf"), Some(0));
         assert_eq!(wl.find(b"Bla"), Some(1));
-        assert_eq!(wl.find(b"Qwerty"), Some(3));
+        assert_eq!(wl.find(b"Qwerty"), Some(2));
     }
 
     #[test]
@@ -982,7 +1034,7 @@ mod test {
             .chunks_exact(4)
             .map(|c| u32::from_be_bytes(c.try_into().unwrap()))
             .collect();
-        assert_eq!(indices, vec![0, 1, 3]);
+        assert_eq!(indices, vec![0, 1, 2]);
     }
 
     #[test]
@@ -1011,7 +1063,7 @@ mod test {
         assert_eq!(reader.find(b"alpha").unwrap(), Some(1));
         assert_eq!(reader.find(b"beta").unwrap(), Some(2));
         assert_eq!(reader.find(b"zeta").unwrap(), Some(0));
-        assert_eq!(reader.find(b"missing").unwrap(), Some(4));
+        assert_eq!(reader.find(b"missing").unwrap(), Some(3));
         assert_eq!(reader.find(b"nope").unwrap(), None);
         assert_eq!(reader.find(b"").unwrap(), None);
     }
