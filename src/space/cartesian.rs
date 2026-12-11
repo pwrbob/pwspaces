@@ -188,12 +188,42 @@ pub struct CartesianSpace {
     sets: Vec<CartesianSet>,
 }
 
+/// Number of candidates two Cartesian products have in common.
+///
+/// The intersection of two products of the same arity is the product of the
+/// pairwise charset intersections; products of different arity share nothing.
+fn intersection_size(a: &CartesianSet, b: &CartesianSet) -> Decimal {
+    if a.len() != b.len() {
+        return Decimal::ZERO;
+    }
+    a.charsets()
+        .iter()
+        .zip(b.charsets())
+        .map(|(x, y)| {
+            let common = x.get_alph_bytes().iter().filter(|c| y.contains(c)).count();
+            Decimal::from(common as u64)
+        })
+        .product()
+}
+
+/// Set equality: order and decomposition do not matter, so
+/// A x {0,1} + A x {2,3} equals A x {0,1,2,3}.
+///
+/// Members of each space are pairwise disjoint, so |self ∩ other| is the sum
+/// of the member-wise intersection sizes, and the spaces are equal exactly
+/// when that sum equals both lengths.
 impl PartialEq for CartesianSpace {
     fn eq(&self, other: &Self) -> bool {
-        // Order and decomposition do not matter: A x {0,1} + A x {2,3} equals
-        // A x {0,1,2,3}.
-        self.sets.iter().all(|s| other.sets.contains(s))
-            && other.sets.iter().all(|s| self.sets.contains(s))
+        let len = self.len();
+        if len != other.len() {
+            return false;
+        }
+        let common: Decimal = self
+            .sets
+            .iter()
+            .flat_map(|a| other.sets.iter().map(move |b| intersection_size(a, b)))
+            .sum();
+        common == len
     }
 }
 
@@ -489,6 +519,49 @@ mod test {
                 set(&[CharSet::Upper, CharSet::Upper]),
             ])
             .unwrap()
+        );
+    }
+
+    #[test]
+    fn test_cartesianunion_equality_is_set_based() {
+        let cs = CharSet::custom_str;
+        let a = cs("ab");
+
+        // the example from the PartialEq documentation
+        let split =
+            CartesianSpace::from_sets(&[set(&[a.clone(), cs("01")]), set(&[a.clone(), cs("23")])])
+                .unwrap();
+        let whole = CartesianSpace::from_charsets(&[a.clone(), cs("0123")]);
+        assert_eq!(split, whole);
+        assert_eq!(whole, split);
+
+        // a decomposition that does not merge member by member
+        let pieces = CartesianSpace::from_sets(&[
+            set(&[cs("ab"), cs("x")]),
+            set(&[cs("a"), cs("y")]),
+            set(&[cs("b"), cs("y")]),
+        ])
+        .unwrap();
+        let square = CartesianSpace::from_charsets(&[cs("ab"), cs("xy")]);
+        assert_eq!(pieces, square);
+
+        // same size, different candidates
+        let tall = CartesianSpace::from_charsets(&[cs("a"), cs("xy")]);
+        let wide = CartesianSpace::from_charsets(&[cs("ab"), cs("x")]);
+        assert_ne!(tall, wide);
+
+        // different arity, same size
+        assert_ne!(
+            CartesianSpace::from_charsets(&[cs("ab")]),
+            CartesianSpace::from_charsets(&[cs("a"), cs("ab")])
+        );
+
+        // empty spaces are equal; the single empty candidate is not empty
+        assert_eq!(CartesianSpace::empty(), CartesianSpace::empty());
+        assert_ne!(CartesianSpace::empty(), CartesianSpace::from_charsets(&[]));
+        assert_eq!(
+            CartesianSpace::from_charsets(&[]),
+            CartesianSpace::from_charsets(&[])
         );
     }
 
