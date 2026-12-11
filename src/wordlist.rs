@@ -269,6 +269,14 @@ impl WordList {
             word_index_files: HashMap::from([(n, index_name)]),
             sorted: Some(build.meta),
         };
+        // A filter from an earlier import describes other content. The header
+        // check would reject it anyway; removing it lets `load` start a fresh
+        // background build instead of deferring it to first use.
+        match std::fs::remove_file(basedir.join(BLOOM_FILE)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
         let meta_path = basedir.join("meta.json");
         let writer = BufWriter::new(File::create(&meta_path)?);
         serde_json::to_writer(writer, &meta)?;
@@ -477,9 +485,10 @@ impl WordList {
     /// temporary file first and is renamed into place.
     pub fn bloom(&self) -> anyhow::Result<Bloom> {
         let n = self.len() as u64;
+        let list_hash = parse_hash(&self.meta.list_hash)?;
         let path = self.basedir.join(BLOOM_FILE);
         if let Ok(data) = std::fs::read(&path)
-            && let Some(bloom) = Bloom::decode(&data, n)
+            && let Some(bloom) = Bloom::decode(&data, n, &list_hash)
         {
             return Ok(bloom);
         }
@@ -495,7 +504,7 @@ impl WordList {
         let mut tmp = tempfile::Builder::new()
             .prefix(".bloom-")
             .tempfile_in(&self.basedir)?;
-        tmp.write_all(&bloom.encode(n))?;
+        tmp.write_all(&bloom.encode(n, &list_hash))?;
         tmp.flush()?;
         tmp.persist(&path).map_err(|e| e.error)?;
         Ok(bloom)
@@ -1455,6 +1464,28 @@ mod test {
         let bloom = wl.bloom().unwrap();
         assert!(bloom.contains(b"one"));
         assert!(bloom.contains(b"two"));
+    }
+
+    #[test]
+    fn test_reimport_does_not_reuse_stale_bloom() {
+        let (dir, wl) = _import_wordlist(b"one\ntwo");
+        let old = wl.bloom().unwrap();
+        assert!(old.contains(b"one"));
+
+        // different content, same number of words, same directory
+        let src = dir.path().join("other.txt");
+        std::fs::write(&src, b"three\nfour").unwrap();
+        let wl = WordList::import(&src, dir.path().to_path_buf(), None).unwrap();
+        let bloom = wl.bloom().unwrap();
+        assert!(bloom.contains(b"three"));
+        assert!(bloom.contains(b"four"));
+
+        // a filter of other content written later is not picked up either
+        let hash = parse_hash(wl.list_hash()).unwrap();
+        let mut foreign = hash;
+        foreign[0] ^= 0xff;
+        std::fs::write(dir.path().join(BLOOM_FILE), old.encode(2, &foreign)).unwrap();
+        assert!(wl.bloom().unwrap().contains(b"three"));
     }
 
     #[test]
