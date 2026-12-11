@@ -172,6 +172,26 @@ impl WordList {
     fn validate(&self) -> anyhow::Result<()> {
         parse_hash(&self.meta.list_hash)?;
         parse_hash(&self.meta.source_hash)?;
+        if self.meta.size > u32::MAX as usize {
+            bail!(
+                "corrupt metadata: {} words exceeds the u32::MAX limit",
+                self.meta.size
+            );
+        }
+        for (n, file) in &self.meta.word_index_files {
+            if *n == 0 {
+                bail!("corrupt metadata: word index {file:?} has step 0");
+            }
+            check_file_name(file)?;
+        }
+        if let Some(sorted) = &self.meta.sorted {
+            if sorted.checkpoint == 0 {
+                bail!("corrupt metadata: sorted index checkpoint is 0");
+            }
+            check_file_name(&sorted.words)?;
+            check_file_name(&sorted.indices)?;
+            check_file_name(&sorted.offsets)?;
+        }
         let list_path = self.basedir.join("list.txt");
         let list_len = metadata(&list_path)?.len();
         if list_len != self.meta.list_len {
@@ -277,9 +297,18 @@ impl WordList {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => return Err(e.into()),
         }
+        // Write to a temporary file and rename it into place, so a crash
+        // cannot leave a half-written meta.json behind.
         let meta_path = basedir.join("meta.json");
-        let writer = BufWriter::new(File::create(&meta_path)?);
-        serde_json::to_writer(writer, &meta)?;
+        let tmp = tempfile::Builder::new()
+            .prefix(".meta-")
+            .tempfile_in(&basedir)?;
+        {
+            let mut writer = BufWriter::new(tmp.as_file());
+            serde_json::to_writer(&mut writer, &meta)?;
+            writer.flush()?;
+        }
+        tmp.persist(&meta_path).map_err(|e| e.error)?;
         Self::load(basedir)
     }
 
@@ -564,6 +593,17 @@ fn sha256_canonical_file(path: &Path) -> anyhow::Result<[u8; 32]> {
 }
 
 /// Parse a lowercase SHA-256 hex string.
+/// Check that a file name recorded in the metadata names a file directly
+/// inside the wordlist directory, so a crafted `meta.json` cannot point
+/// reads at arbitrary paths.
+fn check_file_name(file: &Path) -> anyhow::Result<()> {
+    let mut components = file.components();
+    match (components.next(), components.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Ok(()),
+        _ => bail!("corrupt metadata: {file:?} is not a plain file name"),
+    }
+}
+
 fn parse_hash(hex_hash: &str) -> anyhow::Result<[u8; 32]> {
     let mut out = [0u8; 32];
     hex::decode_to_slice(hex_hash, &mut out)
@@ -1508,6 +1548,42 @@ mod test {
         assert!(bloom.contains(b"alpha"));
         assert!(bloom.contains(b"beta"));
         assert!(!bloom.contains(b"missing-word"));
+    }
+
+    #[test]
+    fn test_load_rejects_malformed_metadata_without_panicking() {
+        type Patch = fn(&mut serde_json::Value);
+        let patches: [(&str, Patch); 7] = [
+            ("zero checkpoint", |m| m["sorted"]["checkpoint"] = 0.into()),
+            ("zero index step", |m| {
+                m["word_index_files"] = serde_json::json!({"0": "word_index-5000.bin"})
+            }),
+            ("size over u32", |m| m["size"] = 5_000_000_000u64.into()),
+            ("absolute index path", |m| {
+                m["word_index_files"] = serde_json::json!({"5000": "/etc/passwd"})
+            }),
+            ("parent index path", |m| {
+                m["word_index_files"] = serde_json::json!({"5000": "../word_index-5000.bin"})
+            }),
+            ("nested sorted path", |m| {
+                m["sorted"]["words"] = "sub/sorted.txt".into()
+            }),
+            ("absolute offsets path", |m| {
+                m["sorted"]["offsets"] = "/dev/null".into()
+            }),
+        ];
+        for (name, patch) in patches {
+            let (dir, _wl) = _import_wordlist(b"one\ntwo\nthree\n");
+            let meta_path = dir.path().join("meta.json");
+            let mut meta: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&meta_path).unwrap()).unwrap();
+            patch(&mut meta);
+            std::fs::write(&meta_path, serde_json::to_vec(&meta).unwrap()).unwrap();
+            assert!(
+                WordList::load(dir.path().to_path_buf()).is_err(),
+                "{name} must be rejected"
+            );
+        }
     }
 
     #[test]
