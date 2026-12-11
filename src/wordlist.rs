@@ -1550,40 +1550,79 @@ mod test {
         assert!(!bloom.contains(b"missing-word"));
     }
 
+    /// Import a three-word list, apply `patch` to its meta.json (with the
+    /// wordlist directory as second argument) and try to load it.
+    fn _load_with_patched_meta(
+        patch: impl FnOnce(&mut serde_json::Value, &Path),
+    ) -> anyhow::Result<WordList> {
+        let (dir, _wl) = _import_wordlist(b"one\ntwo\nthree\n");
+        let meta_path = dir.path().join("meta.json");
+        let mut meta: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&meta_path).unwrap()).unwrap();
+        patch(&mut meta, dir.path());
+        std::fs::write(&meta_path, serde_json::to_vec(&meta).unwrap()).unwrap();
+        WordList::load(dir.path().to_path_buf())
+    }
+
     #[test]
-    fn test_load_rejects_malformed_metadata_without_panicking() {
-        type Patch = fn(&mut serde_json::Value);
-        let patches: [(&str, Patch); 7] = [
-            ("zero checkpoint", |m| m["sorted"]["checkpoint"] = 0.into()),
-            ("zero index step", |m| {
-                m["word_index_files"] = serde_json::json!({"0": "word_index-5000.bin"})
-            }),
-            ("size over u32", |m| m["size"] = 5_000_000_000u64.into()),
-            ("absolute index path", |m| {
-                m["word_index_files"] = serde_json::json!({"5000": "/etc/passwd"})
-            }),
-            ("parent index path", |m| {
-                m["word_index_files"] = serde_json::json!({"5000": "../word_index-5000.bin"})
-            }),
-            ("nested sorted path", |m| {
-                m["sorted"]["words"] = "sub/sorted.txt".into()
-            }),
-            ("absolute offsets path", |m| {
-                m["sorted"]["offsets"] = "/dev/null".into()
-            }),
-        ];
-        for (name, patch) in patches {
-            let (dir, _wl) = _import_wordlist(b"one\ntwo\nthree\n");
-            let meta_path = dir.path().join("meta.json");
-            let mut meta: serde_json::Value =
-                serde_json::from_slice(&std::fs::read(&meta_path).unwrap()).unwrap();
-            patch(&mut meta);
-            std::fs::write(&meta_path, serde_json::to_vec(&meta).unwrap()).unwrap();
-            assert!(
-                WordList::load(dir.path().to_path_buf()).is_err(),
-                "{name} must be rejected"
-            );
-        }
+    fn test_load_rejects_zero_checkpoint() {
+        // used to panic with a division by zero
+        assert!(_load_with_patched_meta(|m, _| m["sorted"]["checkpoint"] = 0.into()).is_err());
+    }
+
+    #[test]
+    fn test_load_rejects_zero_index_step() {
+        // used to panic with a division by zero
+        let r = _load_with_patched_meta(|m, _| {
+            m["word_index_files"] = serde_json::json!({"0": "word_index-5000.bin"})
+        });
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn test_load_rejects_size_over_u32() {
+        // Without index files to contradict it, a huge size used to load
+        // and was then truncated by WordListSpace::new.
+        let r = _load_with_patched_meta(|m, _| {
+            m["size"] = 5_000_000_000u64.into();
+            m["word_index_files"] = serde_json::json!({});
+            m["sorted"] = serde_json::Value::Null;
+        });
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn test_load_accepts_unpatched_metadata() {
+        // guards the tests above: only the patch makes them fail
+        assert!(_load_with_patched_meta(|_, _| {}).is_ok());
+    }
+
+    #[test]
+    fn test_load_rejects_paths_outside_the_wordlist_directory() {
+        // Each path names a file with the right contents, so only the file
+        // name rule can reject it.
+        let absolute = _load_with_patched_meta(|m, dir| {
+            let path = dir.join("word_index-5000.bin");
+            m["word_index_files"] = serde_json::json!({"5000": path});
+        });
+        assert!(absolute.is_err(), "absolute path must be rejected");
+
+        let parent = _load_with_patched_meta(|m, dir| {
+            let name = dir.file_name().unwrap().to_str().unwrap();
+            m["sorted"]["words"] = format!("../{name}/{SORTED_WORDS_FILE}").into();
+        });
+        assert!(parent.is_err(), "path through .. must be rejected");
+
+        let nested = _load_with_patched_meta(|m, dir| {
+            std::fs::create_dir(dir.join("sub")).unwrap();
+            std::fs::copy(
+                dir.join(SORTED_INDICES_FILE),
+                dir.join("sub").join(SORTED_INDICES_FILE),
+            )
+            .unwrap();
+            m["sorted"]["indices"] = format!("sub/{SORTED_INDICES_FILE}").into();
+        });
+        assert!(nested.is_err(), "path into a subdirectory must be rejected");
     }
 
     #[test]

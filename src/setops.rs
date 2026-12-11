@@ -865,6 +865,46 @@ mod test {
     }
 
     #[test]
+    fn test_inline_base_from_json_with_duplicates_emits_each_once() {
+        // Regression: deserialization used to skip de-duplication, and the
+        // difference does not track duplicates.
+        let base: ConcreteSpace = serde_json::from_str(
+            r#"{"type":"inline_wordlist","words":["a","b","a","$HEX[62]","c"]}"#,
+        )
+        .unwrap();
+        let (out, stats) = run(&base, &[inline(&[b"c"])]).unwrap();
+        assert_eq!(out, vec![b"a".to_vec(), b"b".to_vec()]);
+        assert_eq!(stats.base_count, Decimal::from(3));
+        assert_eq!(stats.kept_count, Decimal::from(2));
+    }
+
+    #[test]
+    fn test_wordlist_base_with_truncated_list_is_error() {
+        // Regression: the kept words used to be cut short without an error.
+        let (dir, wl) = import(b"one\ntwo\nthree\nfour");
+        std::fs::write(dir.path().join("list.txt"), b"one\ntwo\n").unwrap();
+        let base = ConcreteSpace::Wordlist(full(&wl));
+        assert!(run(&base, &[inline(&[b"one"])]).is_err());
+    }
+
+    #[test]
+    fn test_reimported_coverage_does_not_use_stale_bloom() {
+        // Regression: a re-import with the same word count reused the old
+        // bloom filter, so the new words were never removed.
+        let (dir, old) = import(b"a\nb");
+        old.bloom().unwrap();
+        let src = dir.path().join("new.txt");
+        std::fs::write(&src, b"c\nd").unwrap();
+        let wl =
+            crate::wordlist::WordList::import(&src, dir.path().to_path_buf(), Some(2)).unwrap();
+
+        let base = cartesian(&[CharSet::custom_str("abcd")]);
+        let (out, stats) = run(&base, &[ConcreteSpace::Wordlist(full(&wl))]).unwrap();
+        assert_eq!(out, vec![b"a".to_vec(), b"b".to_vec()]);
+        assert!(stats.skipped.is_empty());
+    }
+
+    #[test]
     fn test_inline_base_minus_inline_coverage() {
         let base = inline(&[b"a", b"b", b"c"]);
         let cov = inline(&[b"b"]);

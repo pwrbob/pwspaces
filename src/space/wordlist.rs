@@ -467,6 +467,13 @@ mod test {
     }
 
     #[test]
+    fn test_into_inline_unreadable_list_is_error() {
+        let (dir, space) = _test_space(5);
+        std::fs::remove_file(dir.path().join("list.txt")).unwrap();
+        assert!(space.into_inline().is_err());
+    }
+
+    #[test]
     fn test_split_off_inline_keeps_indices_on_error() {
         let (dir, mut space) = _test_space(5);
         std::fs::remove_file(dir.path().join("list.txt")).unwrap();
