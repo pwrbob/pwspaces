@@ -58,8 +58,11 @@ impl<'de> Deserialize<'de> for InlineWordListSpace {
             words: Vec<String>,
         }
         let helper = Helper::deserialize(deserializer)?;
+        // Go through `new` so a deserialized space is de-duplicated exactly like
+        // a constructed one. This also catches distinct encodings of the same
+        // bytes, such as "a" and "$HEX[61]".
         let words = helper.words.iter().map(|s| hexbytes::decode(s)).collect();
-        Ok(InlineWordListSpace { words })
+        Ok(InlineWordListSpace::new(words))
     }
 }
 
@@ -248,6 +251,17 @@ mod test {
         assert_eq!(
             serde_json::from_str::<InlineWordListSpace>(&json).unwrap(),
             space
+        );
+    }
+
+    #[test]
+    fn test_serde_dedups_first_occurrence() {
+        let space: InlineWordListSpace =
+            serde_json::from_str(r#"{"words":["b","a","b","$HEX[61]","c"]}"#).unwrap();
+        assert_eq!(space.len(), Decimal::from(3));
+        assert_eq!(
+            space.iter().collect::<Vec<_>>(),
+            vec![b"b".to_vec(), b"a".to_vec(), b"c".to_vec()]
         );
     }
 
