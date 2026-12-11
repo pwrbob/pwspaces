@@ -437,7 +437,10 @@ fn enumerated_difference(
                     .iter()
                     .all(|b| cov_sets.iter().any(|c| set_subset(b, c)))
                 {
+                    // Nothing is kept, so the result is exact whatever
+                    // earlier coverages could not be applied.
                     stats.kept_count = Decimal::ZERO;
+                    stats.skipped.clear();
                     stats.facts.push(Fact {
                         left: FactSide::Coverage(i),
                         right: FactSide::Base,
@@ -452,6 +455,7 @@ fn enumerated_difference(
                 }
                 if set_skipped.iter().all(|s| *s) {
                     stats.kept_count = Decimal::ZERO;
+                    stats.skipped.clear();
                     return Ok(stats);
                 }
                 if set_skipped.iter().any(|s| *s) {
@@ -925,6 +929,38 @@ c",
                 relation: FactRelation::Contains,
             }
         ));
+    }
+
+    #[test]
+    fn test_full_structural_cover_is_exact_despite_skipped_coverage() {
+        let (_dir, wl) = handmade(b"a\n");
+        let base = cartesian(&[CharSet::Lower]);
+
+        // one coverage contains the whole base
+        let covs = [
+            ConcreteSpace::Wordlist(full(&wl)),
+            cartesian(&[CharSet::AllPrintable]),
+        ];
+        let (out, stats) = run(&base, &covs).unwrap();
+        assert!(out.is_empty());
+        assert!(stats.skipped.is_empty());
+
+        // every member is contained in some coverage member
+        let base = ConcreteSpace::Cartesian(
+            CartesianSpace::from_sets(&[
+                CartesianSet::from(&[CharSet::Upper]),
+                CartesianSet::from(&[CharSet::Lower]),
+            ])
+            .unwrap(),
+        );
+        let covs = [
+            ConcreteSpace::Wordlist(full(&wl)),
+            cartesian(&[CharSet::Upper]),
+            cartesian(&[CharSet::Lower]),
+        ];
+        let (out, stats) = run(&base, &covs).unwrap();
+        assert!(out.is_empty());
+        assert!(stats.skipped.is_empty());
     }
 
     #[test]
