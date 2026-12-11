@@ -317,15 +317,16 @@ fn wordlist_difference(
     // Emit kept words in original file order, restricted to the base ranges.
     let mut kept_count: u64 = 0;
     for (start, end) in base.index_ranges() {
-        let stream = base
+        let mut stream = base
             .wordlist()
             .stream_candidates(start as usize..end as usize + 1)?;
-        for (idx, word) in (start..).zip(stream) {
+        for (idx, word) in (start..).zip(stream.by_ref()) {
             if kept.get(idx) {
                 sink(&word)?;
                 kept_count += 1;
             }
         }
+        stream.finish()?;
     }
     stats.kept_count = Decimal::from(kept_count);
     Ok(stats)

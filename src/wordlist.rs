@@ -277,8 +277,12 @@ impl WordList {
 
     /// Load words in the given range. A range extending past the end of the
     /// wordlist yields the words that exist.
+    ///
+    /// Returns an error if `list.txt` ends before the number of words recorded
+    /// in the metadata, rather than silently returning fewer words.
     pub fn load_candidates(&self, r: Range<usize>) -> anyhow::Result<Vec<PasswordCandidate>> {
-        if r.start >= self.meta.size || r.start >= r.end {
+        let r = r.start..r.end.min(self.meta.size);
+        if r.start >= r.end {
             return Ok(Vec::new());
         }
         let wordlist_path = self.basedir.join("list.txt");
@@ -306,14 +310,14 @@ impl WordList {
         while word_index < r.start {
             buf.clear();
             if f.read_until(b'\n', &mut buf)? == 0 {
-                return Ok(ret);
+                bail!("{}", truncated_list_message(word_index, self.meta.size));
             }
             word_index += 1;
         }
         while word_index < r.end {
             buf.clear();
             if f.read_until(b'\n', &mut buf)? == 0 {
-                break;
+                bail!("{}", truncated_list_message(word_index, self.meta.size));
             }
             word_index += 1;
             let mut l = buf.len();
@@ -326,6 +330,11 @@ impl WordList {
     }
 
     /// Stream words in the given range, opening the file once.
+    ///
+    /// The iterator yields plain words; a read error or a `list.txt` shorter
+    /// than recorded ends the iteration early. Call
+    /// [`WordListRangeIter::finish`] afterwards to find out whether the stream
+    /// was complete.
     pub fn stream_candidates(&self, r: Range<usize>) -> anyhow::Result<WordListRangeIter> {
         let wordlist_path = self.basedir.join("list.txt");
         let mut reader = BufReader::new(File::open(&wordlist_path)?);
@@ -335,6 +344,9 @@ impl WordList {
                 reader,
                 buf: Vec::new(),
                 remaining: 0,
+                position: end,
+                size: self.meta.size,
+                error: None,
             });
         }
 
@@ -351,16 +363,16 @@ impl WordList {
             while word_index < r.start {
                 skip_buf.clear();
                 if reader.read_until(b'\n', &mut skip_buf)? == 0 {
-                    break;
+                    bail!("{}", truncated_list_message(word_index, self.meta.size));
                 }
                 word_index += 1;
             }
         } else {
             let mut skip_buf = Vec::new();
-            for _ in 0..r.start {
+            for word_index in 0..r.start {
                 skip_buf.clear();
                 if reader.read_until(b'\n', &mut skip_buf)? == 0 {
-                    break;
+                    bail!("{}", truncated_list_message(word_index, self.meta.size));
                 }
             }
         }
@@ -369,6 +381,9 @@ impl WordList {
             reader,
             buf: Vec::new(),
             remaining: end - r.start,
+            position: r.start,
+            size: self.meta.size,
+            error: None,
         })
     }
 
@@ -470,9 +485,13 @@ impl WordList {
         }
         let (num_bits, num_hashes) = Bloom::optimal_params(n);
         let mut bloom = Bloom::empty(num_bits, num_hashes);
-        for word in self.stream_candidates(0..self.len())? {
+        // A filter missing words would give false negatives, so it must
+        // never be persisted from an incomplete read.
+        let mut words = self.stream_candidates(0..self.len())?;
+        for word in words.by_ref() {
             bloom.insert(&word);
         }
+        words.finish()?;
         let mut tmp = tempfile::Builder::new()
             .prefix(".bloom-")
             .tempfile_in(&self.basedir)?;
@@ -557,10 +576,37 @@ fn uuid_from_hash(hex_hash: &str) -> Uuid {
 /// Streaming iterator over a range of words in a wordlist file.
 ///
 /// Opens the file once and reads words sequentially, yielding one at a time.
+fn truncated_list_message(found: usize, expected: usize) -> String {
+    format!("list.txt ended after {found} words, but the metadata records {expected}")
+}
+
+/// Streaming iterator over a range of a wordlist, see
+/// [`WordList::stream_candidates`].
 pub struct WordListRangeIter {
     reader: BufReader<File>,
     buf: Vec<u8>,
     remaining: usize,
+    /// index of the next word to be read
+    position: usize,
+    /// number of words recorded in the metadata
+    size: usize,
+    /// the error that ended the iteration early, if any
+    error: Option<anyhow::Error>,
+}
+
+impl WordListRangeIter {
+    /// Whether the iteration so far has been error-free.
+    ///
+    /// Returns the read error, or a truncation error if `list.txt` ended
+    /// before the requested range, that ended the iteration early. Call it
+    /// after iterating: a stream that has not been exhausted is not checked
+    /// for words it has not reached yet.
+    pub fn finish(&mut self) -> anyhow::Result<()> {
+        match self.error.take() {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
 }
 
 impl Iterator for WordListRangeIter {
@@ -571,12 +617,21 @@ impl Iterator for WordListRangeIter {
             return None;
         }
         self.buf.clear();
-        let n = self.reader.read_until(b'\n', &mut self.buf).ok()?;
+        let n = match self.reader.read_until(b'\n', &mut self.buf) {
+            Ok(n) => n,
+            Err(e) => {
+                self.remaining = 0;
+                self.error = Some(anyhow::Error::from(e).context("reading list.txt"));
+                return None;
+            }
+        };
         if n == 0 {
             self.remaining = 0;
+            self.error = Some(anyhow!(truncated_list_message(self.position, self.size)));
             return None;
         }
         self.remaining -= 1;
+        self.position += 1;
         let mut l = self.buf.len();
         if l > 0 && self.buf[l - 1] == b'\n' {
             l -= 1;
@@ -1123,6 +1178,52 @@ mod test {
         let wl = WordList::load(tempdir.path().to_path_buf()).unwrap();
         let words: Vec<_> = wl.stream_candidates(1..100).unwrap().collect();
         assert_eq!(words, vec![b"two".to_vec(), b"three".to_vec()]);
+    }
+
+    /// A loaded five-word list whose `list.txt` is then cut down to two words.
+    /// A placeholder `bloom.bin` keeps `load` from starting a background build.
+    fn _truncated_wordlist() -> (TempDir, WordList) {
+        let tempdir = _setup_wordlist(b"one\ntwo\nthree\nfour\nfive");
+        std::fs::write(tempdir.path().join(BLOOM_FILE), b"placeholder").unwrap();
+        let wl = WordList::load(tempdir.path().to_path_buf()).unwrap();
+        std::fs::write(tempdir.path().join("list.txt"), b"one\ntwo\n").unwrap();
+        (tempdir, wl)
+    }
+
+    #[test]
+    fn test_stream_candidates_truncated_list_is_error() {
+        let (_dir, wl) = _truncated_wordlist();
+        let mut stream = wl.stream_candidates(0..5).unwrap();
+        let words: Vec<_> = stream.by_ref().collect();
+        assert_eq!(words, vec![b"one".to_vec(), b"two".to_vec()]);
+        assert!(stream.finish().is_err());
+
+        // starting past the truncation point fails up front
+        assert!(wl.stream_candidates(3..5).is_err());
+
+        // a complete stream finishes cleanly
+        let mut stream = wl.stream_candidates(0..2).unwrap();
+        assert_eq!(stream.by_ref().count(), 2);
+        assert!(stream.finish().is_ok());
+    }
+
+    #[test]
+    fn test_load_candidates_truncated_list_is_error() {
+        let (_dir, wl) = _truncated_wordlist();
+        assert!(wl.load_candidates(0..5).is_err());
+        assert!(wl.load_candidates(3..4).is_err());
+        assert_eq!(wl.load_candidates(0..2).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn test_bloom_not_built_from_truncated_list() {
+        let (dir, wl) = _truncated_wordlist();
+        assert!(wl.bloom().is_err());
+        // the placeholder is left alone; no incomplete filter replaces it
+        assert_eq!(
+            std::fs::read(dir.path().join(BLOOM_FILE)).unwrap(),
+            b"placeholder"
+        );
     }
 
     #[test]
