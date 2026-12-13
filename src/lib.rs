@@ -33,7 +33,12 @@ pub(crate) fn split_size(size: Decimal) -> Decimal {
 /// together and split results can be handed back as `Box<dyn CandidateSpace>`.
 /// It also requires `Send + Sync` because spaces are shared with worker threads.
 pub trait CandidateSpace: Send + Sync {
-    /// iterate over elements in the space
+    /// Iterate over elements in the space.
+    ///
+    /// Iteration has no error channel: for spaces backed by files, an I/O
+    /// failure ends the iteration early. Use [`CandidateSpace::get_range`],
+    /// or the backing type's own streaming API, when completeness must be
+    /// checked.
     fn iter(&self) -> Box<dyn Iterator<Item = PasswordCandidate> + '_>;
     /// Get a range of elements in the space.
     ///

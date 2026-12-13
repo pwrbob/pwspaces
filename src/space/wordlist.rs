@@ -178,25 +178,42 @@ impl WordListSpace {
 
     /// Convert this entire space into an [`InlineWordListSpace`], materialising
     /// all referenced words.
-    pub fn into_inline(self) -> InlineWordListSpace {
-        InlineWordListSpace::new(self.iter().collect())
+    ///
+    /// Fails if the wordlist cannot be read completely.
+    pub fn into_inline(self) -> anyhow::Result<InlineWordListSpace> {
+        Ok(InlineWordListSpace::new(self.read_words(&self.indices)?))
     }
 
     /// Split off a self-contained [`InlineWordListSpace`] of at least `size`
     /// words, materialising them. The referenced wordlist is left untouched;
     /// the returned space owns its words.
-    pub fn split_off_inline(&mut self, size: Decimal) -> InlineWordListSpace {
+    ///
+    /// If the words cannot be read, an error is returned and `self` is left
+    /// unchanged, so no candidates are lost.
+    pub fn split_off_inline(&mut self, size: Decimal) -> anyhow::Result<InlineWordListSpace> {
         let indices = self.take_indices(size);
-        let mut words = Vec::with_capacity(indices.len());
-        for (start, end) in indices.ranges() {
-            if let Ok(iter) = self
-                .wordlist
-                .stream_candidates(start as usize..end as usize + 1)
-            {
-                words.extend(iter);
+        match self.read_words(&indices) {
+            Ok(words) => Ok(InlineWordListSpace::new(words)),
+            Err(e) => {
+                for (start, end) in indices.ranges() {
+                    self.indices.insert_range(start..=end);
+                }
+                Err(e)
             }
         }
-        InlineWordListSpace::new(words)
+    }
+
+    /// Read the words at `indices`, in index order.
+    fn read_words(&self, indices: &IndexSet) -> anyhow::Result<Vec<PasswordCandidate>> {
+        let mut words = Vec::with_capacity(indices.len());
+        for (start, end) in indices.ranges() {
+            let mut iter = self
+                .wordlist
+                .stream_candidates(start as usize..end as usize + 1)?;
+            words.extend(iter.by_ref());
+            iter.finish()?;
+        }
+        Ok(words)
     }
 
     /// Remove and return at least `size` indices, honouring the at-least split
@@ -442,7 +459,7 @@ mod test {
     #[test]
     fn test_into_inline() {
         let (_dir, space) = _test_space(3);
-        let inline = space.into_inline();
+        let inline = space.into_inline().unwrap();
         assert_eq!(
             inline.iter().collect::<Vec<_>>(),
             vec![b"w0".to_vec(), b"w1".to_vec(), b"w2".to_vec()]
@@ -450,9 +467,25 @@ mod test {
     }
 
     #[test]
+    fn test_into_inline_unreadable_list_is_error() {
+        let (dir, space) = _test_space(5);
+        std::fs::remove_file(dir.path().join("list.txt")).unwrap();
+        assert!(space.into_inline().is_err());
+    }
+
+    #[test]
+    fn test_split_off_inline_keeps_indices_on_error() {
+        let (dir, mut space) = _test_space(5);
+        std::fs::remove_file(dir.path().join("list.txt")).unwrap();
+        assert!(space.split_off_inline(Decimal::from(2)).is_err());
+        assert_eq!(space.len(), Decimal::from(5));
+        assert_eq!(space.index_ranges(), vec![(0, 4)]);
+    }
+
+    #[test]
     fn test_split_off_inline() {
         let (_dir, mut space) = _test_space(5);
-        let inline = space.split_off_inline(Decimal::from(2));
+        let inline = space.split_off_inline(Decimal::from(2)).unwrap();
         assert_eq!(inline.len(), Decimal::from(2));
         assert_eq!(
             inline.iter().collect::<Vec<_>>(),

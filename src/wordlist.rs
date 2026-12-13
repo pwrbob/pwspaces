@@ -172,6 +172,26 @@ impl WordList {
     fn validate(&self) -> anyhow::Result<()> {
         parse_hash(&self.meta.list_hash)?;
         parse_hash(&self.meta.source_hash)?;
+        if self.meta.size > u32::MAX as usize {
+            bail!(
+                "corrupt metadata: {} words exceeds the u32::MAX limit",
+                self.meta.size
+            );
+        }
+        for (n, file) in &self.meta.word_index_files {
+            if *n == 0 {
+                bail!("corrupt metadata: word index {file:?} has step 0");
+            }
+            check_file_name(file)?;
+        }
+        if let Some(sorted) = &self.meta.sorted {
+            if sorted.checkpoint == 0 {
+                bail!("corrupt metadata: sorted index checkpoint is 0");
+            }
+            check_file_name(&sorted.words)?;
+            check_file_name(&sorted.indices)?;
+            check_file_name(&sorted.offsets)?;
+        }
         let list_path = self.basedir.join("list.txt");
         let list_len = metadata(&list_path)?.len();
         if list_len != self.meta.list_len {
@@ -269,16 +289,37 @@ impl WordList {
             word_index_files: HashMap::from([(n, index_name)]),
             sorted: Some(build.meta),
         };
+        // A filter from an earlier import describes other content. The header
+        // check would reject it anyway; removing it lets `load` start a fresh
+        // background build instead of deferring it to first use.
+        match std::fs::remove_file(basedir.join(BLOOM_FILE)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+        // Write to a temporary file and rename it into place, so a crash
+        // cannot leave a half-written meta.json behind.
         let meta_path = basedir.join("meta.json");
-        let writer = BufWriter::new(File::create(&meta_path)?);
-        serde_json::to_writer(writer, &meta)?;
+        let tmp = tempfile::Builder::new()
+            .prefix(".meta-")
+            .tempfile_in(&basedir)?;
+        {
+            let mut writer = BufWriter::new(tmp.as_file());
+            serde_json::to_writer(&mut writer, &meta)?;
+            writer.flush()?;
+        }
+        tmp.persist(&meta_path).map_err(|e| e.error)?;
         Self::load(basedir)
     }
 
     /// Load words in the given range. A range extending past the end of the
     /// wordlist yields the words that exist.
+    ///
+    /// Returns an error if `list.txt` ends before the number of words recorded
+    /// in the metadata, rather than silently returning fewer words.
     pub fn load_candidates(&self, r: Range<usize>) -> anyhow::Result<Vec<PasswordCandidate>> {
-        if r.start >= self.meta.size || r.start >= r.end {
+        let r = r.start..r.end.min(self.meta.size);
+        if r.start >= r.end {
             return Ok(Vec::new());
         }
         let wordlist_path = self.basedir.join("list.txt");
@@ -306,14 +347,14 @@ impl WordList {
         while word_index < r.start {
             buf.clear();
             if f.read_until(b'\n', &mut buf)? == 0 {
-                return Ok(ret);
+                bail!("{}", truncated_list_message(word_index, self.meta.size));
             }
             word_index += 1;
         }
         while word_index < r.end {
             buf.clear();
             if f.read_until(b'\n', &mut buf)? == 0 {
-                break;
+                bail!("{}", truncated_list_message(word_index, self.meta.size));
             }
             word_index += 1;
             let mut l = buf.len();
@@ -326,6 +367,11 @@ impl WordList {
     }
 
     /// Stream words in the given range, opening the file once.
+    ///
+    /// The iterator yields plain words; a read error or a `list.txt` shorter
+    /// than recorded ends the iteration early. Call
+    /// [`WordListRangeIter::finish`] afterwards to find out whether the stream
+    /// was complete.
     pub fn stream_candidates(&self, r: Range<usize>) -> anyhow::Result<WordListRangeIter> {
         let wordlist_path = self.basedir.join("list.txt");
         let mut reader = BufReader::new(File::open(&wordlist_path)?);
@@ -335,6 +381,9 @@ impl WordList {
                 reader,
                 buf: Vec::new(),
                 remaining: 0,
+                position: end,
+                size: self.meta.size,
+                error: None,
             });
         }
 
@@ -351,16 +400,16 @@ impl WordList {
             while word_index < r.start {
                 skip_buf.clear();
                 if reader.read_until(b'\n', &mut skip_buf)? == 0 {
-                    break;
+                    bail!("{}", truncated_list_message(word_index, self.meta.size));
                 }
                 word_index += 1;
             }
         } else {
             let mut skip_buf = Vec::new();
-            for _ in 0..r.start {
+            for word_index in 0..r.start {
                 skip_buf.clear();
                 if reader.read_until(b'\n', &mut skip_buf)? == 0 {
-                    break;
+                    bail!("{}", truncated_list_message(word_index, self.meta.size));
                 }
             }
         }
@@ -369,6 +418,9 @@ impl WordList {
             reader,
             buf: Vec::new(),
             remaining: end - r.start,
+            position: r.start,
+            size: self.meta.size,
+            error: None,
         })
     }
 
@@ -462,21 +514,26 @@ impl WordList {
     /// temporary file first and is renamed into place.
     pub fn bloom(&self) -> anyhow::Result<Bloom> {
         let n = self.len() as u64;
+        let list_hash = parse_hash(&self.meta.list_hash)?;
         let path = self.basedir.join(BLOOM_FILE);
         if let Ok(data) = std::fs::read(&path)
-            && let Some(bloom) = Bloom::decode(&data, n)
+            && let Some(bloom) = Bloom::decode(&data, n, &list_hash)
         {
             return Ok(bloom);
         }
         let (num_bits, num_hashes) = Bloom::optimal_params(n);
         let mut bloom = Bloom::empty(num_bits, num_hashes);
-        for word in self.stream_candidates(0..self.len())? {
+        // A filter missing words would give false negatives, so it must
+        // never be persisted from an incomplete read.
+        let mut words = self.stream_candidates(0..self.len())?;
+        for word in words.by_ref() {
             bloom.insert(&word);
         }
+        words.finish()?;
         let mut tmp = tempfile::Builder::new()
             .prefix(".bloom-")
             .tempfile_in(&self.basedir)?;
-        tmp.write_all(&bloom.encode(n))?;
+        tmp.write_all(&bloom.encode(n, &list_hash))?;
         tmp.flush()?;
         tmp.persist(&path).map_err(|e| e.error)?;
         Ok(bloom)
@@ -536,6 +593,17 @@ fn sha256_canonical_file(path: &Path) -> anyhow::Result<[u8; 32]> {
 }
 
 /// Parse a lowercase SHA-256 hex string.
+/// Check that a file name recorded in the metadata names a file directly
+/// inside the wordlist directory, so a crafted `meta.json` cannot point
+/// reads at arbitrary paths.
+fn check_file_name(file: &Path) -> anyhow::Result<()> {
+    let mut components = file.components();
+    match (components.next(), components.next()) {
+        (Some(std::path::Component::Normal(_)), None) => Ok(()),
+        _ => bail!("corrupt metadata: {file:?} is not a plain file name"),
+    }
+}
+
 fn parse_hash(hex_hash: &str) -> anyhow::Result<[u8; 32]> {
     let mut out = [0u8; 32];
     hex::decode_to_slice(hex_hash, &mut out)
@@ -557,10 +625,37 @@ fn uuid_from_hash(hex_hash: &str) -> Uuid {
 /// Streaming iterator over a range of words in a wordlist file.
 ///
 /// Opens the file once and reads words sequentially, yielding one at a time.
+fn truncated_list_message(found: usize, expected: usize) -> String {
+    format!("list.txt ended after {found} words, but the metadata records {expected}")
+}
+
+/// Streaming iterator over a range of a wordlist, see
+/// [`WordList::stream_candidates`].
 pub struct WordListRangeIter {
     reader: BufReader<File>,
     buf: Vec<u8>,
     remaining: usize,
+    /// index of the next word to be read
+    position: usize,
+    /// number of words recorded in the metadata
+    size: usize,
+    /// the error that ended the iteration early, if any
+    error: Option<anyhow::Error>,
+}
+
+impl WordListRangeIter {
+    /// Whether the iteration so far has been error-free.
+    ///
+    /// Returns the read error, or a truncation error if `list.txt` ended
+    /// before the requested range, that ended the iteration early. Call it
+    /// after iterating: a stream that has not been exhausted is not checked
+    /// for words it has not reached yet.
+    pub fn finish(&mut self) -> anyhow::Result<()> {
+        match self.error.take() {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
 }
 
 impl Iterator for WordListRangeIter {
@@ -571,12 +666,21 @@ impl Iterator for WordListRangeIter {
             return None;
         }
         self.buf.clear();
-        let n = self.reader.read_until(b'\n', &mut self.buf).ok()?;
+        let n = match self.reader.read_until(b'\n', &mut self.buf) {
+            Ok(n) => n,
+            Err(e) => {
+                self.remaining = 0;
+                self.error = Some(anyhow::Error::from(e).context("reading list.txt"));
+                return None;
+            }
+        };
         if n == 0 {
             self.remaining = 0;
+            self.error = Some(anyhow!(truncated_list_message(self.position, self.size)));
             return None;
         }
         self.remaining -= 1;
+        self.position += 1;
         let mut l = self.buf.len();
         if l > 0 && self.buf[l - 1] == b'\n' {
             l -= 1;
@@ -1125,6 +1229,52 @@ mod test {
         assert_eq!(words, vec![b"two".to_vec(), b"three".to_vec()]);
     }
 
+    /// A loaded five-word list whose `list.txt` is then cut down to two words.
+    /// A placeholder `bloom.bin` keeps `load` from starting a background build.
+    fn _truncated_wordlist() -> (TempDir, WordList) {
+        let tempdir = _setup_wordlist(b"one\ntwo\nthree\nfour\nfive");
+        std::fs::write(tempdir.path().join(BLOOM_FILE), b"placeholder").unwrap();
+        let wl = WordList::load(tempdir.path().to_path_buf()).unwrap();
+        std::fs::write(tempdir.path().join("list.txt"), b"one\ntwo\n").unwrap();
+        (tempdir, wl)
+    }
+
+    #[test]
+    fn test_stream_candidates_truncated_list_is_error() {
+        let (_dir, wl) = _truncated_wordlist();
+        let mut stream = wl.stream_candidates(0..5).unwrap();
+        let words: Vec<_> = stream.by_ref().collect();
+        assert_eq!(words, vec![b"one".to_vec(), b"two".to_vec()]);
+        assert!(stream.finish().is_err());
+
+        // starting past the truncation point fails up front
+        assert!(wl.stream_candidates(3..5).is_err());
+
+        // a complete stream finishes cleanly
+        let mut stream = wl.stream_candidates(0..2).unwrap();
+        assert_eq!(stream.by_ref().count(), 2);
+        assert!(stream.finish().is_ok());
+    }
+
+    #[test]
+    fn test_load_candidates_truncated_list_is_error() {
+        let (_dir, wl) = _truncated_wordlist();
+        assert!(wl.load_candidates(0..5).is_err());
+        assert!(wl.load_candidates(3..4).is_err());
+        assert_eq!(wl.load_candidates(0..2).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn test_bloom_not_built_from_truncated_list() {
+        let (dir, wl) = _truncated_wordlist();
+        assert!(wl.bloom().is_err());
+        // the placeholder is left alone; no incomplete filter replaces it
+        assert_eq!(
+            std::fs::read(dir.path().join(BLOOM_FILE)).unwrap(),
+            b"placeholder"
+        );
+    }
+
     #[test]
     fn test_find_with_import() {
         let (_dir, wl) = _import_wordlist(b"Asdf\nBla\nQwerty\nPassword1");
@@ -1357,6 +1507,28 @@ mod test {
     }
 
     #[test]
+    fn test_reimport_does_not_reuse_stale_bloom() {
+        let (dir, wl) = _import_wordlist(b"one\ntwo");
+        let old = wl.bloom().unwrap();
+        assert!(old.contains(b"one"));
+
+        // different content, same number of words, same directory
+        let src = dir.path().join("other.txt");
+        std::fs::write(&src, b"three\nfour").unwrap();
+        let wl = WordList::import(&src, dir.path().to_path_buf(), None).unwrap();
+        let bloom = wl.bloom().unwrap();
+        assert!(bloom.contains(b"three"));
+        assert!(bloom.contains(b"four"));
+
+        // a filter of other content written later is not picked up either
+        let hash = parse_hash(wl.list_hash()).unwrap();
+        let mut foreign = hash;
+        foreign[0] ^= 0xff;
+        std::fs::write(dir.path().join(BLOOM_FILE), old.encode(2, &foreign)).unwrap();
+        assert!(wl.bloom().unwrap().contains(b"three"));
+    }
+
+    #[test]
     fn test_spawn_bloom_build() {
         let (dir, wl) = _import_wordlist(b"one\ntwo\nthree");
         let path = dir.path().join(BLOOM_FILE);
@@ -1376,6 +1548,81 @@ mod test {
         assert!(bloom.contains(b"alpha"));
         assert!(bloom.contains(b"beta"));
         assert!(!bloom.contains(b"missing-word"));
+    }
+
+    /// Import a three-word list, apply `patch` to its meta.json (with the
+    /// wordlist directory as second argument) and try to load it.
+    fn _load_with_patched_meta(
+        patch: impl FnOnce(&mut serde_json::Value, &Path),
+    ) -> anyhow::Result<WordList> {
+        let (dir, _wl) = _import_wordlist(b"one\ntwo\nthree\n");
+        let meta_path = dir.path().join("meta.json");
+        let mut meta: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&meta_path).unwrap()).unwrap();
+        patch(&mut meta, dir.path());
+        std::fs::write(&meta_path, serde_json::to_vec(&meta).unwrap()).unwrap();
+        WordList::load(dir.path().to_path_buf())
+    }
+
+    #[test]
+    fn test_load_rejects_zero_checkpoint() {
+        // used to panic with a division by zero
+        assert!(_load_with_patched_meta(|m, _| m["sorted"]["checkpoint"] = 0.into()).is_err());
+    }
+
+    #[test]
+    fn test_load_rejects_zero_index_step() {
+        // used to panic with a division by zero
+        let r = _load_with_patched_meta(|m, _| {
+            m["word_index_files"] = serde_json::json!({"0": "word_index-5000.bin"})
+        });
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn test_load_rejects_size_over_u32() {
+        // Without index files to contradict it, a huge size used to load
+        // and was then truncated by WordListSpace::new.
+        let r = _load_with_patched_meta(|m, _| {
+            m["size"] = 5_000_000_000u64.into();
+            m["word_index_files"] = serde_json::json!({});
+            m["sorted"] = serde_json::Value::Null;
+        });
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn test_load_accepts_unpatched_metadata() {
+        // guards the tests above: only the patch makes them fail
+        assert!(_load_with_patched_meta(|_, _| {}).is_ok());
+    }
+
+    #[test]
+    fn test_load_rejects_paths_outside_the_wordlist_directory() {
+        // Each path names a file with the right contents, so only the file
+        // name rule can reject it.
+        let absolute = _load_with_patched_meta(|m, dir| {
+            let path = dir.join("word_index-5000.bin");
+            m["word_index_files"] = serde_json::json!({"5000": path});
+        });
+        assert!(absolute.is_err(), "absolute path must be rejected");
+
+        let parent = _load_with_patched_meta(|m, dir| {
+            let name = dir.file_name().unwrap().to_str().unwrap();
+            m["sorted"]["words"] = format!("../{name}/{SORTED_WORDS_FILE}").into();
+        });
+        assert!(parent.is_err(), "path through .. must be rejected");
+
+        let nested = _load_with_patched_meta(|m, dir| {
+            std::fs::create_dir(dir.join("sub")).unwrap();
+            std::fs::copy(
+                dir.join(SORTED_INDICES_FILE),
+                dir.join("sub").join(SORTED_INDICES_FILE),
+            )
+            .unwrap();
+            m["sorted"]["indices"] = format!("sub/{SORTED_INDICES_FILE}").into();
+        });
+        assert!(nested.is_err(), "path into a subdirectory must be rejected");
     }
 
     #[test]

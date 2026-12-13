@@ -215,7 +215,9 @@ drift from the content.
 ### Bloom filter
 
 `bloom()` lazily builds and persists `bloom.bin` (FNV-1a, 0.1% false-positive
-target, magic/version header, atomic rename). It is a prefilter only: positives
+target, magic/version header carrying the list's content hash, atomic rename).
+A filter built for other content is never reused, and import removes any
+existing filter. It is a prefilter only: positives
 are confirmed by the sorted index. Loading a wordlist starts the build in a
 background thread when no filter exists, so first use is usually free.
 

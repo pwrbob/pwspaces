@@ -16,7 +16,10 @@
 
 /// File magic: "MHHF".
 const MAGIC: u32 = 0x4D48_4846;
-const VERSION: u32 = 1;
+/// Version 2 added the wordlist's content hash to the header.
+const VERSION: u32 = 2;
+/// Header: magic, version, word count, bit count, hash count, list hash.
+const HEADER_LEN: usize = 4 + 4 + 8 + 8 + 4 + 32;
 /// Target false-positive rate: 0.1%.
 const FPR_PER_MILLE: u64 = 1;
 const MIN_BITS: u64 = 64;
@@ -102,13 +105,17 @@ impl Bloom {
     }
 
     /// Serialize to the persisted format.
-    pub(crate) fn encode(&self, num_words: u64) -> Vec<u8> {
-        let mut out = Vec::with_capacity(28 + self.bits.len() * 8);
+    ///
+    /// `list_hash` identifies the content the filter was built from, so a
+    /// filter left over from different content is never reused.
+    pub(crate) fn encode(&self, num_words: u64, list_hash: &[u8; 32]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(HEADER_LEN + self.bits.len() * 8);
         out.extend_from_slice(&MAGIC.to_be_bytes());
         out.extend_from_slice(&VERSION.to_be_bytes());
         out.extend_from_slice(&num_words.to_be_bytes());
         out.extend_from_slice(&self.num_bits.to_be_bytes());
         out.extend_from_slice(&self.num_hashes.to_be_bytes());
+        out.extend_from_slice(list_hash);
         for word in &self.bits {
             out.extend_from_slice(&word.to_be_bytes());
         }
@@ -116,9 +123,14 @@ impl Bloom {
     }
 
     /// Decode a serialized filter. Returns `None` unless the header matches and
-    /// the filter was built for `expected_words` words.
-    pub(crate) fn decode(data: &[u8], expected_words: u64) -> Option<Bloom> {
-        if data.len() < 28 {
+    /// the filter was built for `expected_words` words with content hash
+    /// `expected_hash`.
+    pub(crate) fn decode(
+        data: &[u8],
+        expected_words: u64,
+        expected_hash: &[u8; 32],
+    ) -> Option<Bloom> {
+        if data.len() < HEADER_LEN {
             return None;
         }
         let magic = u32::from_be_bytes(data[0..4].try_into().ok()?);
@@ -126,17 +138,22 @@ impl Bloom {
         let num_words = u64::from_be_bytes(data[8..16].try_into().ok()?);
         let num_bits = u64::from_be_bytes(data[16..24].try_into().ok()?);
         let num_hashes = u32::from_be_bytes(data[24..28].try_into().ok()?);
-        if magic != MAGIC || version != VERSION || num_words != expected_words {
+        let list_hash = &data[28..HEADER_LEN];
+        if magic != MAGIC
+            || version != VERSION
+            || num_words != expected_words
+            || list_hash != expected_hash
+        {
             return None;
         }
         if num_bits < MIN_BITS || num_hashes == 0 {
             return None;
         }
         let words = num_bits.div_ceil(64);
-        if data.len() as u64 != 28 + words * 8 {
+        if data.len() as u64 != HEADER_LEN as u64 + words * 8 {
             return None;
         }
-        let (chunks, rest) = data[28..].as_chunks::<8>();
+        let (chunks, rest) = data[HEADER_LEN..].as_chunks::<8>();
         if !rest.is_empty() {
             return None;
         }
@@ -190,11 +207,13 @@ mod test {
         }
     }
 
+    const HASH: [u8; 32] = [7u8; 32];
+
     #[test]
     fn test_encode_decode_roundtrip() {
         let bloom = build(&[b"one", b"two", b"three"]);
-        let data = bloom.encode(3);
-        let back = Bloom::decode(&data, 3).unwrap();
+        let data = bloom.encode(3, &HASH);
+        let back = Bloom::decode(&data, 3, &HASH).unwrap();
         assert_eq!(bloom, back);
         assert!(back.contains(b"two"));
     }
@@ -202,29 +221,36 @@ mod test {
     #[test]
     fn test_decode_rejects_wrong_word_count() {
         let bloom = build(&[b"one", b"two"]);
-        let data = bloom.encode(2);
-        assert!(Bloom::decode(&data, 3).is_none());
+        let data = bloom.encode(2, &HASH);
+        assert!(Bloom::decode(&data, 3, &HASH).is_none());
+    }
+
+    #[test]
+    fn test_decode_rejects_other_content() {
+        let bloom = build(&[b"one", b"two"]);
+        let data = bloom.encode(2, &HASH);
+        assert!(Bloom::decode(&data, 2, &[8u8; 32]).is_none());
     }
 
     #[test]
     fn test_decode_rejects_bad_header_and_truncation() {
         let bloom = build(&[b"one"]);
-        let mut data = bloom.encode(1);
+        let mut data = bloom.encode(1, &HASH);
         data[0] ^= 0xff;
-        assert!(Bloom::decode(&data, 1).is_none());
+        assert!(Bloom::decode(&data, 1, &HASH).is_none());
 
-        let mut data = bloom.encode(1);
+        let mut data = bloom.encode(1, &HASH);
         data.pop();
-        assert!(Bloom::decode(&data, 1).is_none());
+        assert!(Bloom::decode(&data, 1, &HASH).is_none());
 
-        assert!(Bloom::decode(b"", 1).is_none());
-        assert!(Bloom::decode(&[0u8; 28], 1).is_none());
+        assert!(Bloom::decode(b"", 1, &HASH).is_none());
+        assert!(Bloom::decode(&[0u8; HEADER_LEN], 1, &HASH).is_none());
     }
 
     #[test]
     fn test_deterministic_build() {
         let a = build(&[b"alpha", b"beta"]);
         let b = build(&[b"alpha", b"beta"]);
-        assert_eq!(a.encode(2), b.encode(2));
+        assert_eq!(a.encode(2, &HASH), b.encode(2, &HASH));
     }
 }

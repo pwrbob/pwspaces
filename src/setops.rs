@@ -317,15 +317,16 @@ fn wordlist_difference(
     // Emit kept words in original file order, restricted to the base ranges.
     let mut kept_count: u64 = 0;
     for (start, end) in base.index_ranges() {
-        let stream = base
+        let mut stream = base
             .wordlist()
             .stream_candidates(start as usize..end as usize + 1)?;
-        for (idx, word) in (start..).zip(stream) {
+        for (idx, word) in (start..).zip(stream.by_ref()) {
             if kept.get(idx) {
                 sink(&word)?;
                 kept_count += 1;
             }
         }
+        stream.finish()?;
     }
     stats.kept_count = Decimal::from(kept_count);
     Ok(stats)
@@ -436,7 +437,10 @@ fn enumerated_difference(
                     .iter()
                     .all(|b| cov_sets.iter().any(|c| set_subset(b, c)))
                 {
+                    // Nothing is kept, so the result is exact whatever
+                    // earlier coverages could not be applied.
                     stats.kept_count = Decimal::ZERO;
+                    stats.skipped.clear();
                     stats.facts.push(Fact {
                         left: FactSide::Coverage(i),
                         right: FactSide::Base,
@@ -451,6 +455,7 @@ fn enumerated_difference(
                 }
                 if set_skipped.iter().all(|s| *s) {
                     stats.kept_count = Decimal::ZERO;
+                    stats.skipped.clear();
                     return Ok(stats);
                 }
                 if set_skipped.iter().any(|s| *s) {
@@ -860,6 +865,46 @@ mod test {
     }
 
     #[test]
+    fn test_inline_base_from_json_with_duplicates_emits_each_once() {
+        // Regression: deserialization used to skip de-duplication, and the
+        // difference does not track duplicates.
+        let base: ConcreteSpace = serde_json::from_str(
+            r#"{"type":"inline_wordlist","words":["a","b","a","$HEX[62]","c"]}"#,
+        )
+        .unwrap();
+        let (out, stats) = run(&base, &[inline(&[b"c"])]).unwrap();
+        assert_eq!(out, vec![b"a".to_vec(), b"b".to_vec()]);
+        assert_eq!(stats.base_count, Decimal::from(3));
+        assert_eq!(stats.kept_count, Decimal::from(2));
+    }
+
+    #[test]
+    fn test_wordlist_base_with_truncated_list_is_error() {
+        // Regression: the kept words used to be cut short without an error.
+        let (dir, wl) = import(b"one\ntwo\nthree\nfour");
+        std::fs::write(dir.path().join("list.txt"), b"one\ntwo\n").unwrap();
+        let base = ConcreteSpace::Wordlist(full(&wl));
+        assert!(run(&base, &[inline(&[b"one"])]).is_err());
+    }
+
+    #[test]
+    fn test_reimported_coverage_does_not_use_stale_bloom() {
+        // Regression: a re-import with the same word count reused the old
+        // bloom filter, so the new words were never removed.
+        let (dir, old) = import(b"a\nb");
+        old.bloom().unwrap();
+        let src = dir.path().join("new.txt");
+        std::fs::write(&src, b"c\nd").unwrap();
+        let wl =
+            crate::wordlist::WordList::import(&src, dir.path().to_path_buf(), Some(2)).unwrap();
+
+        let base = cartesian(&[CharSet::custom_str("abcd")]);
+        let (out, stats) = run(&base, &[ConcreteSpace::Wordlist(full(&wl))]).unwrap();
+        assert_eq!(out, vec![b"a".to_vec(), b"b".to_vec()]);
+        assert!(stats.skipped.is_empty());
+    }
+
+    #[test]
     fn test_inline_base_minus_inline_coverage() {
         let base = inline(&[b"a", b"b", b"c"]);
         let cov = inline(&[b"b"]);
@@ -924,6 +969,38 @@ c",
                 relation: FactRelation::Contains,
             }
         ));
+    }
+
+    #[test]
+    fn test_full_structural_cover_is_exact_despite_skipped_coverage() {
+        let (_dir, wl) = handmade(b"a\n");
+        let base = cartesian(&[CharSet::Lower]);
+
+        // one coverage contains the whole base
+        let covs = [
+            ConcreteSpace::Wordlist(full(&wl)),
+            cartesian(&[CharSet::AllPrintable]),
+        ];
+        let (out, stats) = run(&base, &covs).unwrap();
+        assert!(out.is_empty());
+        assert!(stats.skipped.is_empty());
+
+        // every member is contained in some coverage member
+        let base = ConcreteSpace::Cartesian(
+            CartesianSpace::from_sets(&[
+                CartesianSet::from(&[CharSet::Upper]),
+                CartesianSet::from(&[CharSet::Lower]),
+            ])
+            .unwrap(),
+        );
+        let covs = [
+            ConcreteSpace::Wordlist(full(&wl)),
+            cartesian(&[CharSet::Upper]),
+            cartesian(&[CharSet::Lower]),
+        ];
+        let (out, stats) = run(&base, &covs).unwrap();
+        assert!(out.is_empty());
+        assert!(stats.skipped.is_empty());
     }
 
     #[test]
