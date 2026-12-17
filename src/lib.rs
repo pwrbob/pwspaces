@@ -17,6 +17,7 @@ pub use space::CharSet;
 pub use space::ConcreteSpace;
 pub use space::InlineWordListSpace;
 pub use space::WordListSpace;
+pub use wordlist::WordListSummary;
 
 /// A single password candidate (raw bytes).
 pub type PasswordCandidate = Vec<u8>;
