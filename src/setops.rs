@@ -30,7 +30,11 @@
 //! positions as inclusive index ranges, so the result can be used as a
 //! [`WordListSpace::from_ranges`] view instead of materialising the words.
 //! [`DifferenceStats::coverage`] reports, per coverage, how many base
-//! candidates it matched.
+//! candidates it matched. These counts never slow the difference down: a
+//! count that would need an extra pass over a wordlist coverage (a wordlist
+//! coverage of a cartesian base with members removed structurally) is `None`
+//! unless [`DifferenceOptions::force_coverage_counts`] is set via
+//! [`difference_with`].
 
 use crate::bloom::Bloom;
 use crate::space::{CartesianSet, CharSet};
@@ -99,28 +103,55 @@ pub struct CoverageStats {
     ///
     /// A candidate matched by several coverages counts once for each of them,
     /// so the sum over all coverages can exceed `base_count - kept_count`.
-    /// The count is exact for every applied coverage, including base members
-    /// that were removed structurally without being enumerated. A skipped
-    /// coverage (see [`DifferenceStats::skipped`]) reports zero.
+    /// A skipped coverage (see [`DifferenceStats::skipped`]) reports
+    /// `Some(0)`.
+    ///
+    /// `None` only when the count would cost work the difference does not
+    /// otherwise do: a wordlist coverage of a cartesian base where at least
+    /// one base member was removed structurally (without enumeration),
+    /// including the early exits where every member is. Counting its matches
+    /// in those members would need an extra pass over the coverage's words.
+    /// Set [`DifferenceOptions::force_coverage_counts`] to pay for that pass
+    /// and always get `Some`. Every other count is `Some` and exact.
     ///
     /// A `Decimal` like `base_count`, because a cartesian coverage of a
     /// cartesian base can match more candidates than fit in a `u64`.
-    pub removed_from_base: Decimal,
+    pub removed_from_base: Option<Decimal>,
+}
+
+/// Options for [`difference_with`].
+#[derive(Debug, Clone, Default)]
+pub struct DifferenceOptions {
+    /// Compute every per-coverage count exactly, even when that needs an
+    /// extra pass over a wordlist coverage. Off by default.
+    pub force_coverage_counts: bool,
 }
 
 /// Subtract `coverages` from `base`, passing every kept candidate to `sink`.
 ///
 /// The sink receives raw candidate bytes without a trailing newline. For
 /// wordlist bases the kept candidates are emitted in original file order.
+///
+/// Equivalent to [`difference_with`] with default [`DifferenceOptions`].
 pub fn difference(
     base: &ConcreteSpace,
     coverages: &[ConcreteSpace],
     sink: &mut dyn FnMut(&[u8]) -> anyhow::Result<()>,
 ) -> anyhow::Result<DifferenceStats> {
+    difference_with(base, coverages, &DifferenceOptions::default(), sink)
+}
+
+/// [`difference`] with explicit [`DifferenceOptions`].
+pub fn difference_with(
+    base: &ConcreteSpace,
+    coverages: &[ConcreteSpace],
+    options: &DifferenceOptions,
+    sink: &mut dyn FnMut(&[u8]) -> anyhow::Result<()>,
+) -> anyhow::Result<DifferenceStats> {
     match base {
         ConcreteSpace::Wordlist(ws) => wordlist_difference(ws, coverages, sink),
         ConcreteSpace::Cartesian(_) | ConcreteSpace::InlineWordlist(_) => {
-            enumerated_difference(base, coverages, sink)
+            enumerated_difference(base, coverages, options, sink)
         }
     }
 }
@@ -361,7 +392,7 @@ fn wordlist_difference(
     stats.coverage = removed
         .into_iter()
         .map(|n| CoverageStats {
-            removed_from_base: Decimal::from(n),
+            removed_from_base: Some(Decimal::from(n)),
         })
         .collect();
 
@@ -505,6 +536,7 @@ fn process_candidate(
 fn enumerated_difference(
     base: &ConcreteSpace,
     coverages: &[ConcreteSpace],
+    options: &DifferenceOptions,
     sink: &mut dyn FnMut(&[u8]) -> anyhow::Result<()>,
 ) -> anyhow::Result<DifferenceStats> {
     let mut stats = DifferenceStats {
@@ -657,6 +689,7 @@ fn enumerated_difference(
         &stats.skipped,
         &pred_covs,
         &oracle_covs,
+        options.force_coverage_counts,
     )?;
 
     if fully_enumerated && visited > 0 {
@@ -700,8 +733,9 @@ fn enumerated_difference(
 /// Cartesian coverages of a cartesian base are counted structurally, which is
 /// exact and covers members that were never enumerated. Other coverages count
 /// their hits among the enumerated candidates, plus their words inside base
-/// members that were removed structurally (read once from the coverage, so
-/// the cost is bounded by the coverage's size, never the base's).
+/// members that were removed structurally. For an inline coverage that is an
+/// in-memory scan; for a wordlist coverage it is an extra read of the
+/// coverage, done only when `force` is set (the count is `None` otherwise).
 fn enumerated_coverage_stats(
     coverages: &[ConcreteSpace],
     base_sets: &[&CartesianSet],
@@ -709,6 +743,7 @@ fn enumerated_coverage_stats(
     skipped_covs: &[usize],
     pred_covs: &[(usize, PredFn<'_>, u64)],
     oracle_covs: &[OracleCov<'_>],
+    force: bool,
 ) -> anyhow::Result<Vec<CoverageStats>> {
     let removed_sets: Vec<&CartesianSet> = base_sets
         .iter()
@@ -719,10 +754,11 @@ fn enumerated_coverage_stats(
     let mut out = Vec::with_capacity(coverages.len());
     for (i, cov) in coverages.iter().enumerate() {
         let removed = match cov {
-            _ if skipped_covs.contains(&i) => Decimal::ZERO,
+            _ if skipped_covs.contains(&i) => Some(Decimal::ZERO),
             ConcreteSpace::Cartesian(cs) if !base_sets.is_empty() => {
-                cartesian_overlap(base_sets, cs.sets())
+                Some(cartesian_overlap(base_sets, cs.sets()))
             }
+            ConcreteSpace::Wordlist(_) if !removed_sets.is_empty() && !force => None,
             _ => {
                 let enumerated = pred_covs
                     .iter()
@@ -735,7 +771,7 @@ fn enumerated_coverage_stats(
                 } else {
                     count_words_in(cov, &removed_sets)?
                 };
-                Decimal::from(enumerated + structural)
+                Some(Decimal::from(enumerated + structural))
             }
         };
         out.push(CoverageStats {
@@ -1281,12 +1317,33 @@ d",
         assert_eq!(stats.kept_ranges, Some(vec![]));
     }
 
-    fn removed(stats: &DifferenceStats) -> Vec<Decimal> {
+    fn removed(stats: &DifferenceStats) -> Vec<Option<Decimal>> {
         stats.coverage.iter().map(|c| c.removed_from_base).collect()
     }
 
-    fn dec(values: &[u64]) -> Vec<Decimal> {
-        values.iter().map(|&v| Decimal::from(v)).collect()
+    /// Expected counts, all computed.
+    fn dec(values: &[u64]) -> Vec<Option<Decimal>> {
+        values.iter().map(|&v| Some(Decimal::from(v))).collect()
+    }
+
+    /// Expected counts, some of which may be `None`.
+    fn opt(values: &[Option<u64>]) -> Vec<Option<Decimal>> {
+        values.iter().map(|v| v.map(Decimal::from)).collect()
+    }
+
+    fn run_forced(
+        base: &ConcreteSpace,
+        coverages: &[ConcreteSpace],
+    ) -> anyhow::Result<(Vec<PasswordCandidate>, DifferenceStats)> {
+        let options = DifferenceOptions {
+            force_coverage_counts: true,
+        };
+        let mut out = Vec::new();
+        let stats = difference_with(base, coverages, &options, &mut |word| {
+            out.push(word.to_vec());
+            Ok(())
+        })?;
+        Ok((out, stats))
     }
 
     /// The kept ranges as a view iterate exactly the sink output, and their
@@ -1412,7 +1469,7 @@ d",
         assert_eq!(stats.skipped, vec![3]);
         assert_eq!(removed(&stats), dec(&[2, 2, 2, 0, 0]));
         // Overlapping coverages are counted once each.
-        let sum: Decimal = removed(&stats).into_iter().sum();
+        let sum: Decimal = removed(&stats).into_iter().flatten().sum();
         assert!(sum > stats.base_count - stats.kept_count);
         assert_view_matches(&wl, &out, &stats);
     }
@@ -1478,9 +1535,15 @@ d",
             // Overlaps the first coverage on the skipped member.
             cartesian(&[CharSet::custom_str("ABCxyz")]),
         ];
+        // By default the wordlist coverage is not re-read for the skipped
+        // member, so its count is not computed; the cheap ones are.
         let (out, stats) = run(&base, &covs).unwrap();
         assert_eq!(out.len(), 26 - 2 - 3);
-        // A, B and Q lie in the skipped member and still count.
+        assert_eq!(removed(&stats), opt(&[Some(26), None, Some(2), Some(6)]));
+
+        // Forced: A, B and Q lie in the skipped member and still count.
+        let (forced_out, stats) = run_forced(&base, &covs).unwrap();
+        assert_eq!(forced_out, out);
         assert_eq!(removed(&stats), dec(&[26, 3, 2, 6]));
     }
 
@@ -1503,16 +1566,72 @@ d",
             cartesian(&[CharSet::Lower]),
             inline(&[b"x", b"Y", b"zz"]),
         ];
+        // Default: the wordlist counts would need a read; the rest is cheap.
         let (out, stats) = run(&base, &covs).unwrap();
+        assert!(out.is_empty());
+        assert!(stats.skipped.is_empty());
+        assert_eq!(
+            removed(&stats),
+            opt(&[None, None, Some(26), Some(26), Some(2)])
+        );
+
+        // Forced: exact for every coverage.
+        let (out, stats) = run_forced(&base, &covs).unwrap();
         assert!(out.is_empty());
         assert!(stats.skipped.is_empty());
         assert_eq!(removed(&stats), dec(&[2, 2, 26, 26, 2]));
 
         // One coverage containing the whole base.
-        let covs = [inline(&[b"a"]), cartesian(&[CharSet::AllPrintable])];
+        let covs = [
+            inline(&[b"a"]),
+            cartesian(&[CharSet::AllPrintable]),
+            ConcreteSpace::Wordlist(full(&wl)),
+        ];
         let (out, stats) = run(&base, &covs).unwrap();
         assert!(out.is_empty());
-        assert_eq!(removed(&stats), dec(&[1, 52]));
+        assert_eq!(removed(&stats), opt(&[Some(1), Some(52), None]));
+        let (out, stats) = run_forced(&base, &covs).unwrap();
+        assert!(out.is_empty());
+        assert_eq!(removed(&stats), dec(&[1, 52, 2]));
+    }
+
+    #[test]
+    fn test_early_exit_does_not_read_wordlist_coverage_by_default() {
+        let base = cartesian(&[CharSet::Lower]);
+        let (dir, wl) = import(b"a\nb");
+        let covs = [
+            cartesian(&[CharSet::AllPrintable]),
+            ConcreteSpace::Wordlist(full(&wl)),
+        ];
+        // With the coverage's files gone, any read of it fails.
+        for file in ["list.txt", "sorted.txt"] {
+            std::fs::remove_file(dir.path().join(file)).unwrap();
+        }
+        let (out, stats) = run(&base, &covs).unwrap();
+        assert!(out.is_empty());
+        assert_eq!(removed(&stats), opt(&[Some(26), None]));
+        assert!(run_forced(&base, &covs).is_err());
+    }
+
+    #[test]
+    fn test_coverage_counts_without_structural_removal_are_always_computed() {
+        // Cartesian base, nothing removed structurally: every count is a
+        // byproduct of the enumeration.
+        let base = cartesian(&[CharSet::custom_str("abcd")]);
+        let (_dir, wl) = import(b"a\nb\nz");
+        let (_dir2, unsorted) = handmade(b"c\n");
+        let covs = [
+            ConcreteSpace::Wordlist(full(&wl)),
+            inline(&[b"b", b"c"]),
+            cartesian(&[CharSet::custom_str("bx")]),
+            ConcreteSpace::Wordlist(full(&unsorted)),
+        ];
+        let (out, stats) = run(&base, &covs).unwrap();
+        assert_eq!(out, vec![b"d".to_vec()]);
+        assert_eq!(stats.skipped, vec![3]);
+        assert_eq!(removed(&stats), dec(&[2, 2, 1, 0]));
+        let (_, forced) = run_forced(&base, &covs).unwrap();
+        assert_eq!(removed(&forced), removed(&stats));
     }
 
     #[test]
@@ -1521,7 +1640,7 @@ d",
         let base = cartesian(&vec![CharSet::AllPrintable; 12]);
         let (out, stats) = run(&base, std::slice::from_ref(&base)).unwrap();
         assert!(out.is_empty());
-        assert_eq!(stats.coverage[0].removed_from_base, stats.base_count);
+        assert_eq!(stats.coverage[0].removed_from_base, Some(stats.base_count));
         assert!(stats.base_count > Decimal::from(u64::MAX));
     }
 }

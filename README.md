@@ -269,11 +269,21 @@ returns statistics:
   `WordListSpace::from_ranges(base_wordlist, &kept_ranges)` is a view over
   exactly the kept candidates, in sink order, without materialising them;
 - `coverage`: one `CoverageStats` per coverage, in argument order.
-  `removed_from_base` (a `Decimal`) is the number of base candidates that
-  coverage matches. A candidate matched by several coverages counts for each,
-  so the sum can exceed `base_count - kept_count`. It is exact even for base
-  members removed structurally without enumeration, and zero for a skipped
-  coverage.
+  `removed_from_base` (an `Option<Decimal>`) is the number of base candidates
+  that coverage matches. A candidate matched by several coverages counts for
+  each, so the sum can exceed `base_count - kept_count`. A skipped coverage
+  reports `Some(0)`.
+
+  Counting never slows the difference down. A count is `None` only for a
+  wordlist coverage of a cartesian base where some base member was removed
+  structurally, including the early exits where every member is. Counting
+  that coverage would need an extra pass over its words. Every other count is
+  `Some` and exact, including cartesian coverages of members that were never
+  enumerated.
+
+`setops::difference_with(base, coverages, &options, sink)` takes
+`DifferenceOptions`. With `force_coverage_counts: true` it pays for that
+extra pass, so every count is `Some`. `difference` uses the default options.
 
 Strategies:
 
