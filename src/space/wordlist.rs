@@ -30,8 +30,13 @@ impl IndexSet {
     }
 
     /// Check whether the index set contains `index`.
+    ///
+    /// The ranges are sorted and disjoint, so this is a binary search.
     pub fn contains(&self, index: u32) -> bool {
-        self.0.as_ref().iter().any(|r| r.contains(&index))
+        let ranges = self.0.as_ref();
+        // first range whose end is not below `index`
+        let i = ranges.partition_point(|r| *r.end() < index);
+        ranges.get(i).is_some_and(|r| *r.start() <= index)
     }
 
     /// The index ranges as `(start, end)` inclusive pairs.
@@ -326,6 +331,18 @@ mod test {
 
         a.insert_range(1001..=1100);
         assert_eq!(a.len(), 300);
+    }
+
+    #[test]
+    fn test_indexset_contains() {
+        assert!(!IndexSet::new().contains(0));
+        let set = IndexSet::from_ranges(&[(2, 4), (7, 7), (10, 12), (u32::MAX - 1, u32::MAX)]);
+        let expected = [2, 3, 4, 7, 10, 11, 12];
+        for i in 0..20 {
+            assert_eq!(set.contains(i), expected.contains(&i), "index {i}");
+        }
+        assert!(set.contains(u32::MAX));
+        assert!(!set.contains(u32::MAX - 2));
     }
 
     #[test]

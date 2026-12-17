@@ -276,6 +276,27 @@ Missing sorted indices on a base or during a read are errors, not skips; I/O
 failures propagate. `skipped.is_empty()` is the exactness signal. There is no
 duplicate tracking because no base can contain a candidate twice.
 
+### Intersection
+
+`setops::intersection(a, b)` takes two `WordListSpace`s and returns the words
+they share as positions, not words:
+
+```rust
+let common = pwspaces::intersection(&a, &b)?;
+// common.count: number of shared words
+// common.in_a / common.in_b: inclusive, ascending, coalesced (start, end)
+// index ranges into a's and b's wordlists
+let a_and_b = WordListSpace::from_ranges(a.wordlist().clone(), &common.in_a)?;
+```
+
+`from_ranges(a's wordlist, in_a)` and `from_ranges(b's wordlist, in_b)` hold
+the same words, so `A = (A \ B) ⊔ (A ∩ B)` can be built without reading the
+lists into memory. Only each space's own index ranges are considered, so
+subset views work; both sides may use the same wordlist. The work is one
+sorted merge over both `sorted.txt` files, and memory is one bit per word of
+each wordlist (about 108 MB for 866M lines). Membership is exact; a missing
+sorted index on either side is an error.
+
 ## Splitting contract
 
 `split_off(size)` returns **at least** `size` candidates when the space has
