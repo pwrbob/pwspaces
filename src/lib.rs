@@ -15,6 +15,7 @@ pub use setops::{DifferenceStats, Fact, FactRelation, FactSide, difference};
 pub use space::CartesianSpace;
 pub use space::CharSet;
 pub use space::ConcreteSpace;
+pub use space::IndexSet;
 pub use space::InlineWordListSpace;
 pub use space::WordListSpace;
 

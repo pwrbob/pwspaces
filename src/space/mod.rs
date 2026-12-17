@@ -7,11 +7,13 @@
 mod cartesian;
 mod charset;
 mod hexbytes;
+mod index_set;
 mod inline_wordlist;
 mod wordlist;
 
 pub use cartesian::{CartesianSet, CartesianSpace};
 pub use charset::CharSet;
+pub use index_set::IndexSet;
 pub use inline_wordlist::InlineWordListSpace;
 pub use wordlist::WordListSpace;
 
