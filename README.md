@@ -162,6 +162,37 @@ JSON:
 An empty space is `{"sets": []}`; a zero-dimension set (`{"sets": [[]]}`) is the
 single empty candidate, which is different from empty.
 
+### Masks
+
+`Mask::parse` reads strict hashcat mask syntax and `Mask::to_space` turns it
+into a single-product `CartesianSpace`:
+
+```rust
+use pwspaces::{CandidateSpace, CharSet, Mask};
+
+let mask = Mask::parse("pass?l?d", &[])?;            // 6 positions
+assert_eq!(mask.to_space().len(), 260.into());
+
+// hashcat -1 ?l?d  ?1?1
+let custom = CharSet::from_hashcat("?l?d")?;
+let space = Mask::parse("?1?1", &[custom])?.to_space();
+assert_eq!(space.len(), (36 * 36).into());
+
+// and back to hashcat syntax plus the custom charsets it needs
+let (text, customs) = Mask::parse("?1?1", &[CharSet::custom_str("abc")])?.to_hashcat()?;
+assert_eq!(text, "?1?1");
+```
+
+Built-ins match hashcat byte for byte: `?l` a-z, `?u` A-Z, `?d` 0-9, `?h`
+0-9a-f, `?H` 0-9A-F, `?s` the 33 printable non-alphanumeric ASCII bytes
+including space, `?a` = `?l?u?d?s` (95 bytes), `?b` all 256 bytes. `?1`..`?4`
+refer to the custom charsets (hashcat `-1`..`-4`), `??` is a literal `?`, and
+every other byte is a literal position (so a multi-byte UTF-8 character becomes
+several positions). There is no `^k` repetition syntax: in hashcat `?d^5` means
+a digit followed by the literals `^` and `5`, and it means the same here. Hex
+masks (`--hex-charset`), `.hcmask` files and increment mode are not supported.
+The empty mask is the single empty candidate.
+
 ## Wordlists
 
 A wordlist is a directory:
@@ -300,7 +331,7 @@ empties the space.
 |---|---|---|---|
 | `-a 0` | dictionary | `WordListSpace` | supported |
 | `-a 1` | combinator | — | not represented yet |
-| `-a 3` | brute force | `CartesianSpace` | supported |
+| `-a 3` | brute force | `CartesianSpace`, from a mask via `Mask::parse` | supported |
 | `-a 6/7` | hybrid | — | not represented yet |
 | `-a 0 -r` | rules | `RuledSpace` | deferred until rules are implemented |
 

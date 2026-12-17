@@ -3,6 +3,8 @@ use std::ops::Range;
 
 /// Bloom filter prefilter for wordlists.
 pub mod bloom;
+/// Hashcat mask parsing into Cartesian spaces.
+pub mod mask;
 /// Set operations over candidate spaces.
 pub mod setops;
 /// Module containing various password candidate spaces
@@ -11,6 +13,7 @@ pub mod space;
 pub mod wordlist;
 
 pub use bloom::Bloom;
+pub use mask::Mask;
 pub use setops::{DifferenceStats, Fact, FactRelation, FactSide, difference};
 pub use space::CartesianSpace;
 pub use space::CharSet;
