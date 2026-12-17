@@ -262,6 +262,13 @@ impl WordList {
         if wordlist != list_path {
             std::fs::copy(wordlist, &list_path)?;
         }
+        Self::import_list(basedir, index_step)
+    }
+
+    /// The import pipeline after `basedir/list.txt` is in place: de-duplicate
+    /// it, build the indices and write `meta.json`.
+    fn import_list(basedir: PathBuf, index_step: Option<usize>) -> anyhow::Result<WordList> {
+        let list_path = basedir.join("list.txt");
         let n = index_step.unwrap_or(5000);
         let index_name = PathBuf::from(format!("word_index-{n}.bin"));
         let index_path = basedir.join(&index_name);
@@ -722,33 +729,49 @@ pub fn create_index(wordlist: &Path, indexfile: &Path, n: usize) -> anyhow::Resu
     Ok(word_index)
 }
 
-/// Create the sorted index files in `basedir` and return the build result.
-///
-/// Words are read into a single arena buffer with one small entry per word and
-/// sorted by their bytes. Duplicate words keep the first occurrence; if any
-/// duplicates were found, the unique words are also written in first-occurrence
-/// order to a temporary file whose path is returned so the caller can replace
-/// `list.txt` with it. The output is `sorted.txt` (words, newline-delimited),
-/// `sorted_indices.bin` (`u32` original indices) and `sorted_offsets_<K>.bin`
-/// (sparse `u64` offsets every `checkpoint` words).
-///
-/// The SHA-256 of the input bytes and of the final list are computed in the
-/// same pass.
-pub(crate) fn create_sorted_list(
-    wordlist: &Path,
-    basedir: &Path,
-    checkpoint: usize,
-) -> anyhow::Result<SortedBuild> {
-    if checkpoint == 0 {
-        bail!("sorted checkpoint must be positive");
-    }
-    /// Byte range of a word in the arena plus its original index.
-    struct SortEntry {
-        offset: usize,
-        len: u32,
-        orig: u32,
+/// Byte range of a word in an arena plus its original index.
+struct SortEntry {
+    offset: usize,
+    len: u32,
+    orig: u32,
+}
+
+/// The words of a list file, sorted and de-duplicated in memory, with the
+/// hashes recorded at import. Built by [`read_deduped`].
+struct DedupedWords {
+    /// bytes of every word read, concatenated without separators
+    arena: Vec<u8>,
+    /// unique words in ascending byte order. `orig` is the word's index in the
+    /// de-duplicated list, i.e. its rank among first occurrences.
+    entries: Vec<SortEntry>,
+    /// number of words (lines) read, including duplicates
+    total_words: usize,
+    /// SHA-256 of the raw input bytes
+    source_hash: [u8; 32],
+    /// SHA-256 of the unique words in first-occurrence order, each followed by
+    /// one newline
+    list_hash: [u8; 32],
+}
+
+impl DedupedWords {
+    fn word(&self, entry: &SortEntry) -> &[u8] {
+        &self.arena[entry.offset..entry.offset + entry.len as usize]
     }
 
+    fn removed_duplicates(&self) -> usize {
+        self.total_words - self.entries.len()
+    }
+}
+
+/// Read `wordlist` into memory, sort it and drop duplicate words, keeping the
+/// first occurrence. Writes nothing.
+///
+/// Words are read into a single arena buffer with one small entry per word and
+/// sorted by `(bytes, original index)`. The SHA-256 of the input bytes and of
+/// the de-duplicated list are computed here. This is the analysis phase of
+/// import, shared by [`create_sorted_list`] and [`WordList::summary`] so both
+/// report the same counts and hashes.
+fn read_deduped(wordlist: &Path) -> anyhow::Result<DedupedWords> {
     let mut f = BufReader::new(File::open(wordlist)?);
     let mut arena: Vec<u8> = Vec::new();
     let mut entries: Vec<SortEntry> = Vec::new();
@@ -789,80 +812,126 @@ pub(crate) fn create_sorted_list(
     }
 
     entries.sort_by(|a, b| word_cmp(&arena, a, b).then(a.orig.cmp(&b.orig)));
-    let total_entries = entries.len();
+    let total_words = entries.len();
     entries.dedup_by(|a, b| word_cmp(&arena, a, b) == std::cmp::Ordering::Equal);
-    let source_hash: [u8; 32] = source_hasher.finalize().into();
-    let removed_duplicates = total_entries - entries.len();
-    let list_hash: [u8; 32] = if removed_duplicates > 0 {
-        // Write unique words in first-occurrence order, renumbering the
-        // surviving entries to match the rewritten list, then restore word
-        // order for the sorted files.
-        let parent = wordlist.parent().unwrap_or_else(|| Path::new("."));
-        let tmp = tempfile::Builder::new()
-            .prefix(".list-dedup-")
-            .tempfile_in(parent)?;
+    let list_hash: [u8; 32] = if entries.len() < total_words {
+        // Hash the unique words in first-occurrence order, renumbering the
+        // surviving entries to their index in the de-duplicated list, then
+        // restore word order.
+        entries.sort_by_key(|e| e.orig);
         let mut list_hasher = Sha256::new();
-        {
-            let mut out = BufWriter::new(tmp.as_file());
-            entries.sort_by_key(|e| e.orig);
-            for (new_index, entry) in entries.iter_mut().enumerate() {
-                let start = entry.offset;
-                let len = entry.len as usize;
-                let word = &arena[start..start + len];
-                out.write_all(word)?;
-                out.write_all(b"\n")?;
-                list_hasher.update(word);
-                list_hasher.update(b"\n");
-                entry.orig = new_index as u32;
-            }
-            out.flush()?;
+        for (new_index, entry) in entries.iter_mut().enumerate() {
+            list_hasher.update(&arena[entry.offset..entry.offset + entry.len as usize]);
+            list_hasher.update(b"\n");
+            entry.orig = new_index as u32;
         }
-        tmp.persist(wordlist).map_err(|e| e.error)?;
         entries.sort_by(|a, b| word_cmp(&arena, a, b));
         list_hasher.finalize().into()
     } else {
+        // Without duplicates the de-duplicated list is the input itself.
         canonical_hasher.finalize().into()
     };
+    Ok(DedupedWords {
+        arena,
+        entries,
+        total_words,
+        source_hash: source_hasher.finalize().into(),
+        list_hash,
+    })
+}
 
-    let words_path = basedir.join(SORTED_WORDS_FILE);
-    let indices_path = basedir.join(SORTED_INDICES_FILE);
+/// Create the sorted index files in `basedir` and return the build result.
+///
+/// The words are read and de-duplicated by [`read_deduped`]. If any
+/// duplicates were found, `wordlist` is replaced with the unique words in
+/// first-occurrence order (via a temporary file renamed into place). The
+/// output is `sorted.txt` (words, newline-delimited), `sorted_indices.bin`
+/// (`u32` original indices) and `sorted_offsets_<K>.bin` (sparse `u64` offsets
+/// every `checkpoint` words).
+pub(crate) fn create_sorted_list(
+    wordlist: &Path,
+    basedir: &Path,
+    checkpoint: usize,
+) -> anyhow::Result<SortedBuild> {
+    if checkpoint == 0 {
+        bail!("sorted checkpoint must be positive");
+    }
+    let words = read_deduped(wordlist)?;
+    if words.removed_duplicates() > 0 {
+        rewrite_deduped_list(wordlist, &words)?;
+    }
+    let meta = write_sorted_files(&words, basedir, checkpoint)?;
+    Ok(SortedBuild {
+        meta,
+        source_hash: words.source_hash,
+        list_hash: words.list_hash,
+        removed_duplicates: words.removed_duplicates(),
+    })
+}
+
+/// Replace `wordlist` with the unique words of `words` in first-occurrence
+/// order.
+fn rewrite_deduped_list(wordlist: &Path, words: &DedupedWords) -> anyhow::Result<()> {
+    // `orig` numbers the unique words 0..n in first-occurrence order, so it
+    // inverts directly into a permutation without another sort.
+    let mut order = vec![0u32; words.entries.len()];
+    for (pos, entry) in words.entries.iter().enumerate() {
+        order[entry.orig as usize] = pos as u32;
+    }
+    let parent = wordlist.parent().unwrap_or_else(|| Path::new("."));
+    let tmp = tempfile::Builder::new()
+        .prefix(".list-dedup-")
+        .tempfile_in(parent)?;
+    {
+        let mut out = BufWriter::new(tmp.as_file());
+        for pos in order {
+            out.write_all(words.word(&words.entries[pos as usize]))?;
+            out.write_all(b"\n")?;
+        }
+        out.flush()?;
+    }
+    tmp.persist(wordlist).map_err(|e| e.error)?;
+    Ok(())
+}
+
+/// Write `sorted.txt`, `sorted_indices.bin` and `sorted_offsets_<K>.bin` for
+/// `words` into `basedir`.
+fn write_sorted_files(
+    words: &DedupedWords,
+    basedir: &Path,
+    checkpoint: usize,
+) -> anyhow::Result<SortedIndexMeta> {
     let offsets_name = format!("{SORTED_OFFSETS_PREFIX}{checkpoint}.bin");
-    let offsets_path = basedir.join(&offsets_name);
-    let mut words = BufWriter::new(File::create(&words_path)?);
-    let mut indices = BufWriter::new(File::create(&indices_path)?);
-    let mut offsets = BufWriter::new(File::create(&offsets_path)?);
+    let mut words_out = BufWriter::new(File::create(basedir.join(SORTED_WORDS_FILE))?);
+    let mut indices = BufWriter::new(File::create(basedir.join(SORTED_INDICES_FILE))?);
+    let mut offsets = BufWriter::new(File::create(basedir.join(&offsets_name))?);
 
     let mut off: u64 = 0;
-    for (pos, entry) in entries.iter().enumerate() {
+    for (pos, entry) in words.entries.iter().enumerate() {
         if pos % checkpoint == 0 {
             offsets.write_all(&off.to_be_bytes())?;
         }
-        let word = &arena[entry.offset..entry.offset + entry.len as usize];
-        words.write_all(word)?;
-        words.write_all(b"\n")?;
+        let word = words.word(entry);
+        words_out.write_all(word)?;
+        words_out.write_all(b"\n")?;
         indices.write_all(&entry.orig.to_be_bytes())?;
         off += word.len() as u64 + 1;
     }
-    words.flush()?;
+    words_out.flush()?;
     indices.flush()?;
     offsets.flush()?;
 
-    let blocks = num_blocks(entries.len(), checkpoint);
-    let meta = SortedIndexMeta {
+    let unique_words = words.entries.len();
+    let blocks = num_blocks(unique_words, checkpoint);
+    Ok(SortedIndexMeta {
         words: PathBuf::from(SORTED_WORDS_FILE),
         indices: PathBuf::from(SORTED_INDICES_FILE),
         offsets: PathBuf::from(offsets_name),
         checkpoint,
-        unique_words: entries.len(),
+        unique_words,
         words_len: off,
-        indices_len: 4 * entries.len() as u64,
+        indices_len: 4 * unique_words as u64,
         offsets_len: 8 * blocks as u64,
-    };
-    Ok(SortedBuild {
-        meta,
-        source_hash,
-        list_hash,
-        removed_duplicates,
     })
 }
 
