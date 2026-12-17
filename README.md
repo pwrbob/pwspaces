@@ -262,7 +262,18 @@ returns statistics:
 - `skipped`: coverage indexes that could not be applied (only a wordlist
   coverage without a sorted index); the result is then a superset of the true
   difference, never a subset;
-- `facts`: containment/disjointness relations discovered for free.
+- `facts`: containment/disjointness relations discovered for free;
+- `kept_ranges`: for a wordlist base, the kept positions as inclusive,
+  ascending, coalesced index ranges (`Some(vec![])` when nothing is kept,
+  `None` for cartesian and inline bases).
+  `WordListSpace::from_ranges(base_wordlist, &kept_ranges)` is a view over
+  exactly the kept candidates, in sink order, without materialising them;
+- `coverage`: one `CoverageStats` per coverage, in argument order.
+  `removed_from_base` (a `Decimal`) is the number of base candidates that
+  coverage matches. A candidate matched by several coverages counts for each,
+  so the sum can exceed `base_count - kept_count`. It is exact even for base
+  members removed structurally without enumeration, and zero for a skipped
+  coverage.
 
 Strategies:
 
