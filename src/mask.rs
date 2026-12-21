@@ -73,7 +73,7 @@ fn builtin(token: u8) -> Option<CharSet> {
 }
 
 /// Built-in tokens in the order [`Mask::to_hashcat`] tries them.
-const BUILTIN_TOKENS: [u8; 8] = [b'l', b'u', b'd', b'h', b'H', b's', b'a', b'b'];
+const BUILTIN_TOKENS: [u8; 8] = *b"ludhHsab";
 
 /// One element of a mask or custom charset definition.
 enum Token {
