@@ -372,6 +372,9 @@ cargo build
 cargo test
 ```
 
+The minimum supported Rust version is 1.90 (`rust-version` in
+`Cargo.toml`); CI builds, lints and tests with exactly that version.
+
 The crate uses `rust_decimal` for lengths, `serde`/`serde_json` for the typed
 representation, `sha2`/`hex` for content
 hashes and `$HEX` encoding, and `uuid` for content-derived identities.
