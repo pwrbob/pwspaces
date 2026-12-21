@@ -181,11 +181,25 @@ Import pipeline:
 
 1. copy the input to `list.txt` (skipped if it is already there);
 2. read it once into memory, sort by `(word, original index)`, drop duplicate
-   runs keeping the first occurrence;
+   runs keeping the first occurrence, and compute both hashes;
 3. if duplicates were removed, rewrite `list.txt` in first-occurrence order;
 4. write the sorted files and the per-N word index;
-5. compute hashes and metadata.
+5. write `meta.json` (via a temporary file renamed into place).
 
+`WordList::import_from_reader(reader, basedir, index_step)` runs the same
+pipeline on a stream, for example the kept candidates of `difference` written
+one per line into a file or pipe. The stream goes to a temporary file in
+`basedir` that becomes `list.txt` only once the stream has ended, so a failed
+stream leaves neither `list.txt` nor `meta.json` behind. The result is identical
+to importing a file with the same bytes.
+
+`WordList::summary(path)` returns what an import would record (`words`
+including duplicates, `unique_words`, `removed_duplicates`, both hashes and the
+`wordlist_id`) without writing anything. It shares step 2 with import, so it
+needs the same memory and time as that sort: it is free of disk writes, not
+cheap.
+
+`WordList::len()` is the number of unique words (`size` in `meta.json`).
 `WordList::load` validates metadata and file lengths cheaply; a full hash check
 is a separate, explicit `verify_hash()`.
 
