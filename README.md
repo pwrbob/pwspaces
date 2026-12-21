@@ -181,11 +181,25 @@ Import pipeline:
 
 1. copy the input to `list.txt` (skipped if it is already there);
 2. read it once into memory, sort by `(word, original index)`, drop duplicate
-   runs keeping the first occurrence;
+   runs keeping the first occurrence, and compute both hashes;
 3. if duplicates were removed, rewrite `list.txt` in first-occurrence order;
 4. write the sorted files and the per-N word index;
-5. compute hashes and metadata.
+5. write `meta.json` (via a temporary file renamed into place).
 
+`WordList::import_from_reader(reader, basedir, index_step)` runs the same
+pipeline on a stream, for example the kept candidates of `difference` written
+one per line into a file or pipe. The stream goes to a temporary file in
+`basedir` that becomes `list.txt` only once the stream has ended, so a failed
+stream leaves neither `list.txt` nor `meta.json` behind. The result is identical
+to importing a file with the same bytes.
+
+`WordList::summary(path)` returns what an import would record (`words`
+including duplicates, `unique_words`, `removed_duplicates`, both hashes and the
+`wordlist_id`) without writing anything. It shares step 2 with import, so it
+needs the same memory and time as that sort: it is free of disk writes, not
+cheap.
+
+`WordList::len()` is the number of unique words (`size` in `meta.json`).
 `WordList::load` validates metadata and file lengths cheaply; a full hash check
 is a separate, explicit `verify_hash()`.
 
@@ -230,6 +244,36 @@ let full = WordListSpace::new(wl.clone());
 let subset = WordListSpace::from_ranges(wl, &[(0, 9), (50, 99)])?;
 assert_eq!(subset.index_ranges(), vec![(0, 9), (50, 99)]);
 ```
+
+The selected indices are an `IndexSet`: sorted, coalesced inclusive `u32`
+ranges with set operations. Build one incrementally or from ranges in any
+order, combine it, and turn it back into a space:
+
+```rust
+use pwspaces::{IndexSet, WordListSpace};
+
+let mut kept = IndexSet::new();
+kept.insert_range(50, 99)?;
+kept.insert_range(0, 9)?;
+let extra = IndexSet::from_ranges(&[(95, 120), (8, 12)])?;
+
+assert_eq!(kept.union(&extra).ranges(), vec![(0, 12), (50, 120)]);
+assert_eq!(kept.intersection(&extra).ranges(), vec![(8, 9), (95, 99)]);
+assert_eq!(kept.difference(&extra).ranges(), vec![(0, 7), (50, 94)]);
+assert_eq!(kept.len(), 60);
+assert!(kept.contains(75));
+
+// everything in the wordlist that is not kept
+assert_eq!(subset.indices(), &kept);
+let wl = subset.wordlist().clone();
+let removed = kept.complement(wl.len() as u64);
+let rest = WordListSpace::from_indices(wl, removed)?;
+```
+
+- `from_ranges` and `from_indices` reject indices past the end of the
+  wordlist; `from_ranges` merges unsorted and overlapping ranges.
+- `IndexSet::len()` is a `u64`; `complement(n)` is taken within `0..n`.
+- `IndexSet` serializes as `[[start,end],..]`, the same shape as `indices`.
 
 - The space references the wordlist by path; words stay on disk.
 - `get_range` maps positions through the index ranges, so a subset space
@@ -350,5 +394,5 @@ cargo test
 ```
 
 The crate uses `rust_decimal` for lengths, `serde`/`serde_json` for the typed
-representation, `range-set` for wordlist index sets, `sha2`/`hex` for content
+representation, `sha2`/`hex` for content
 hashes and `$HEX` encoding, and `uuid` for content-derived identities.

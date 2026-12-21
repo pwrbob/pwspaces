@@ -2,86 +2,12 @@ use crate::{
     CandidateSpace, ConcreteSpace, InlineWordListSpace, PasswordCandidate, split_size,
     wordlist::WordList,
 };
-use derived_deref::{Deref, DerefMut};
-use range_set::RangeSet;
 use rust_decimal::{Decimal, prelude::ToPrimitive};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::ops::RangeInclusive;
 use std::path::PathBuf;
 use uuid::Uuid;
 
-#[derive(Deref, DerefMut, Clone, Debug)]
-struct IndexSet(RangeSet<[RangeInclusive<u32>; 1]>);
-
-impl IndexSet {
-    /// create a new empty `IndexSet`
-    pub fn new() -> IndexSet {
-        IndexSet(RangeSet::new())
-    }
-
-    /// the number of indices in the set
-    pub fn len(&self) -> usize {
-        // all ranges are inclusive, so we need the +1 for each one
-        self.0
-            .as_ref()
-            .iter()
-            .map(|x| *x.end() as usize - *x.start() as usize + 1)
-            .sum()
-    }
-
-    /// Check whether the index set contains `index`.
-    ///
-    /// The ranges are sorted and disjoint, so this is a binary search.
-    pub fn contains(&self, index: u32) -> bool {
-        let ranges = self.0.as_ref();
-        // first range whose end is not below `index`
-        let i = ranges.partition_point(|r| *r.end() < index);
-        ranges.get(i).is_some_and(|r| *r.start() <= index)
-    }
-
-    /// The index ranges as `(start, end)` inclusive pairs.
-    pub fn ranges(&self) -> Vec<(u32, u32)> {
-        self.0
-            .as_ref()
-            .iter()
-            .map(|r| (*r.start(), *r.end()))
-            .collect()
-    }
-
-    /// Build an `IndexSet` from `(start, end)` inclusive pairs.
-    pub fn from_ranges(ranges: &[(u32, u32)]) -> IndexSet {
-        let mut set = RangeSet::<[RangeInclusive<u32>; 1]>::new();
-        for &(start, end) in ranges {
-            set.insert_range(start..=end);
-        }
-        IndexSet(set)
-    }
-
-    /// Create a new `IndexSet` containing the given number of indices while removing them from this set.
-    pub fn split_off(&mut self, size: usize) -> IndexSet {
-        let mut newrangeset = RangeSet::<[RangeInclusive<u32>; 1]>::new();
-        let mut count = 0;
-        for r in self.0.as_ref().iter() {
-            if size as u32 - count == 0 {
-                break;
-            }
-            if r.end() - r.start() + 1 > size as u32 - count {
-                // split and remove
-                newrangeset.insert_range(*r.start()..=(r.start() + size as u32 - count - 1));
-                count += size as u32 - count;
-            } else {
-                // range is equal or smaller: keep the whole thing
-                newrangeset.insert_range(r.clone());
-                count += r.end() - r.start() + 1;
-            }
-        }
-        // now remove from ours
-        for r in newrangeset.as_ref().iter() {
-            self.0.remove_range(r.clone());
-        }
-        IndexSet(newrangeset)
-    }
-}
+use super::IndexSet;
 
 /// A password candidate space based on a wordlist.
 ///
@@ -141,24 +67,38 @@ impl WordListSpace {
         let len = wordlist.len();
         let mut indices = IndexSet::new();
         if len > 0 {
-            indices.insert_range(0..=(len as u32 - 1));
+            // a wordlist holds at most u32::MAX words, so the last index fits
+            let last = u32::try_from(len - 1).expect("wordlist index exceeds u32");
+            indices
+                .insert_range(0, last)
+                .expect("0..=last is a valid range");
         }
         WordListSpace { wordlist, indices }
     }
 
     /// Create a space covering only the given `(start, end)` inclusive index
-    /// ranges. Every range must lie within the wordlist.
+    /// ranges. The ranges may come in any order and may overlap; they are
+    /// merged. A range with start greater than end, or reaching past the end
+    /// of the wordlist, is an error.
     pub fn from_ranges(wordlist: WordList, ranges: &[(u32, u32)]) -> anyhow::Result<WordListSpace> {
+        Self::from_indices(wordlist, IndexSet::from_ranges(ranges)?)
+    }
+
+    /// Create a space covering the given indices of the wordlist. Every index
+    /// must lie within the wordlist.
+    pub fn from_indices(wordlist: WordList, indices: IndexSet) -> anyhow::Result<WordListSpace> {
         let len = wordlist.len();
-        for &(start, end) in ranges {
-            if start > end || end as usize >= len {
-                anyhow::bail!("index range {start}..={end} is outside 0..{len}");
-            }
+        if let Some(max) = indices.max()
+            && max as usize >= len
+        {
+            anyhow::bail!("index {max} is outside the wordlist range 0..{len}");
         }
-        Ok(WordListSpace {
-            wordlist,
-            indices: IndexSet::from_ranges(ranges),
-        })
+        Ok(WordListSpace { wordlist, indices })
+    }
+
+    /// The set of wordlist indices this space covers.
+    pub fn indices(&self) -> &IndexSet {
+        &self.indices
     }
 
     /// UUID of the underlying wordlist, assigned at import.
@@ -200,9 +140,7 @@ impl WordListSpace {
         match self.read_words(&indices) {
             Ok(words) => Ok(InlineWordListSpace::new(words)),
             Err(e) => {
-                for (start, end) in indices.ranges() {
-                    self.indices.insert_range(start..=end);
-                }
+                self.indices = self.indices.union(&indices);
                 Err(e)
             }
         }
@@ -210,7 +148,7 @@ impl WordListSpace {
 
     /// Read the words at `indices`, in index order.
     fn read_words(&self, indices: &IndexSet) -> anyhow::Result<Vec<PasswordCandidate>> {
-        let mut words = Vec::with_capacity(indices.len());
+        let mut words = Vec::with_capacity(usize::try_from(indices.len()).unwrap_or(0));
         for (start, end) in indices.ranges() {
             let mut iter = self
                 .wordlist
@@ -230,8 +168,8 @@ impl WordListSpace {
             all
         } else {
             let take = split_size(size)
-                .to_usize()
-                .unwrap_or(usize::MAX)
+                .to_u64()
+                .unwrap_or(u64::MAX)
                 .min(self.indices.len());
             self.indices.split_off(take)
         }
@@ -258,7 +196,7 @@ impl CandidateSpace for WordListSpace {
         let mut result = Vec::new();
         let mut position = 0usize;
         for (start, end) in self.indices.ranges() {
-            let len = (end - start + 1) as usize;
+            let len = (end - start) as usize + 1;
             if position + len <= range.start {
                 position += len;
                 continue;
@@ -279,7 +217,7 @@ impl CandidateSpace for WordListSpace {
     }
 
     fn len(&self) -> Decimal {
-        Decimal::from(self.indices.len() as u64)
+        Decimal::from(self.indices.len())
     }
 
     fn split_off(&mut self, size: Decimal) -> Box<dyn CandidateSpace> {
@@ -314,60 +252,6 @@ mod test {
         std::fs::remove_file(&src).unwrap();
         let space = WordListSpace::new(wordlist);
         (dir, space)
-    }
-
-    #[test]
-    fn test_indexset_insert() {
-        let mut a = IndexSet::new();
-        assert_eq!(a.len(), 0);
-        a.insert_range(0..=99);
-        assert_eq!(a.len(), 100);
-        a.insert(100);
-        assert_eq!(a.len(), 101);
-
-        // 100 was already added
-        a.insert_range(100..=199);
-        assert_eq!(a.len(), 200);
-
-        a.insert_range(1001..=1100);
-        assert_eq!(a.len(), 300);
-    }
-
-    #[test]
-    fn test_indexset_contains() {
-        assert!(!IndexSet::new().contains(0));
-        let set = IndexSet::from_ranges(&[(2, 4), (7, 7), (10, 12), (u32::MAX - 1, u32::MAX)]);
-        let expected = [2, 3, 4, 7, 10, 11, 12];
-        for i in 0..20 {
-            assert_eq!(set.contains(i), expected.contains(&i), "index {i}");
-        }
-        assert!(set.contains(u32::MAX));
-        assert!(!set.contains(u32::MAX - 2));
-    }
-
-    #[test]
-    fn test_indexset_split_off() {
-        let mut a = IndexSet::new();
-        a.insert_range(0..=99);
-        assert_eq!(a.len(), 100);
-        for n in 0..=99 {
-            let mut aa = a.clone();
-            let b = aa.split_off(n);
-            assert_eq!(aa.len(), 100 - n);
-            assert_eq!(b.len(), n);
-        }
-
-        let mut a = IndexSet::new();
-        a.insert_range(0..=49);
-        a.insert_range(51..=100);
-        assert_eq!(a.len(), 100);
-        for n in 0..=99 {
-            let mut aa = a.clone();
-            assert_eq!(aa.len(), 100);
-            let b = aa.split_off(n);
-            assert_eq!(aa.len(), 100 - n);
-            assert_eq!(b.len(), n);
-        }
     }
 
     #[test]
@@ -444,6 +328,42 @@ mod test {
         // Empty range set is an empty space, distinct from the full space.
         let empty = WordListSpace::from_ranges(wordlist, &[]).unwrap();
         assert!(empty.is_empty());
+    }
+
+    #[test]
+    fn test_from_ranges_merges_unsorted_overlapping() {
+        let (_dir, space) = _test_space(10);
+        let sub =
+            WordListSpace::from_ranges(space.wordlist().clone(), &[(6, 8), (0, 2), (1, 3), (4, 4)])
+                .unwrap();
+        assert_eq!(sub.index_ranges(), vec![(0, 4), (6, 8)]);
+        assert_eq!(sub.len(), Decimal::from(8));
+    }
+
+    #[test]
+    fn test_from_indices() {
+        let (_dir, space) = _test_space(10);
+        let wl = space.wordlist().clone();
+        let idx = IndexSet::from_ranges(&[(7, 9), (0, 1)]).unwrap();
+        let sub = WordListSpace::from_indices(wl.clone(), idx.clone()).unwrap();
+        assert_eq!(sub.index_ranges(), idx.ranges());
+        assert_eq!(sub.indices(), &idx);
+        assert!(sub.indices_contain(8));
+        assert!(!sub.indices_contain(5));
+        assert_eq!(space.indices().ranges(), vec![(0, 9)]);
+
+        // out of range
+        let bad = IndexSet::from_ranges(&[(0, 1), (9, 10)]).unwrap();
+        assert!(WordListSpace::from_indices(wl.clone(), bad).is_err());
+        // empty
+        let empty = WordListSpace::from_indices(wl.clone(), IndexSet::new()).unwrap();
+        assert!(empty.is_empty());
+
+        // removed part of the wordlist is the complement of the kept part
+        let removed = sub.indices().complement(wl.len() as u64);
+        assert_eq!(removed.ranges(), vec![(2, 6)]);
+        let rest = WordListSpace::from_indices(wl, removed).unwrap();
+        assert_eq!(rest.len() + sub.len(), space.len());
     }
 
     #[test]

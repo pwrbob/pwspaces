@@ -87,6 +87,25 @@ pub(crate) struct SortedBuild {
     removed_duplicates: usize,
 }
 
+/// What [`WordList::import`] would record for a wordlist file, computed by
+/// [`WordList::summary`] without writing anything.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WordListSummary {
+    /// number of words (lines) in the file, including duplicates
+    pub words: usize,
+    /// number of distinct words; the imported wordlist's
+    /// [`len`](WordList::len) and the `size` in `meta.json`
+    pub unique_words: usize,
+    /// number of duplicate entries import would remove (`words - unique_words`)
+    pub removed_duplicates: usize,
+    /// SHA-256 of the de-duplicated content, lowercase hex
+    pub list_hash: String,
+    /// SHA-256 of the file's raw bytes, lowercase hex
+    pub source_hash: String,
+    /// identity the imported wordlist would have
+    pub wordlist_id: Uuid,
+}
+
 /// Represents a wordlist with accompanying metadata.
 /// For candidate spaces based on wordlists, see `WordListSpace`.
 #[derive(Debug, Clone)]
@@ -150,7 +169,10 @@ impl WordList {
         Ok(())
     }
 
-    /// Number of words in the wordlist.
+    /// Number of (unique) words in the wordlist. Duplicates were removed at
+    /// import, so this is the `size` recorded in `meta.json`; see
+    /// [`removed_duplicates`](WordList::removed_duplicates) for how many
+    /// entries were dropped.
     pub fn len(&self) -> usize {
         self.meta.size
     }
@@ -262,6 +284,94 @@ impl WordList {
         if wordlist != list_path {
             std::fs::copy(wordlist, &list_path)?;
         }
+        Self::import_list(basedir, index_step)
+    }
+
+    /// Import a new wordlist from a stream, e.g. the output of
+    /// [`difference`](crate::setops::difference), and create all required
+    /// indices.
+    ///
+    /// The stream holds one word per line, like the file given to
+    /// [`WordList::import`], and the result is the same as importing a file
+    /// with the same bytes: same `list_hash`, `source_hash`,
+    /// `removed_duplicates`, `len()` and `wordlist_id()`.
+    ///
+    /// The stream is written to a temporary file in `basedir` and renamed to
+    /// `list.txt` only once it has been read to the end, so a stream that fails
+    /// midway leaves no partial `list.txt` and no `meta.json` behind, and an
+    /// earlier import in `basedir` is left untouched.
+    ///
+    /// Feeding the kept candidates of a difference through a pipe or a file:
+    ///
+    /// ```no_run
+    /// # fn main() -> anyhow::Result<()> {
+    /// use std::io::{BufWriter, Write};
+    /// use std::path::PathBuf;
+    /// use pwspaces::{difference, ConcreteSpace};
+    /// use pwspaces::wordlist::WordList;
+    /// # let (base, coverages): (ConcreteSpace, Vec<ConcreteSpace>) = unimplemented!();
+    ///
+    /// let mut out = BufWriter::new(std::fs::File::create("remaining.txt")?);
+    /// difference(&base, &coverages, &mut |word| {
+    ///     out.write_all(word)?;
+    ///     out.write_all(b"\n")?;
+    ///     Ok(())
+    /// })?;
+    /// out.flush()?;
+    /// drop(out);
+    ///
+    /// let file = std::fs::File::open("remaining.txt")?;
+    /// let wl = WordList::import_from_reader(file, PathBuf::from("./wordlists/remaining"), None)?;
+    /// # Ok(())
+    /// # }
+    /// ```
+    pub fn import_from_reader(
+        mut reader: impl Read,
+        basedir: PathBuf,
+        index_step: Option<usize>,
+    ) -> anyhow::Result<WordList> {
+        if !basedir.is_dir() {
+            bail!("basedir {:?} is not a directory", basedir);
+        }
+        // The temporary file is deleted when dropped on any error path.
+        let tmp = tempfile::Builder::new()
+            .prefix(".list-import-")
+            .tempfile_in(&basedir)?;
+        {
+            let mut writer = BufWriter::new(tmp.as_file());
+            std::io::copy(&mut reader, &mut writer)?;
+            writer.flush()?;
+        }
+        tmp.persist(basedir.join("list.txt")).map_err(|e| e.error)?;
+        Self::import_list(basedir, index_step)
+    }
+
+    /// Count, de-duplicate and hash a wordlist file without importing it.
+    ///
+    /// Returns the values [`WordList::import`] would record for `path`: the
+    /// hashes come from the same code as import, so `list_hash`,
+    /// `source_hash`, `removed_duplicates` and `wordlist_id` match the imported
+    /// wordlist, and `unique_words` matches its [`len`](WordList::len).
+    ///
+    /// This writes nothing to disk, but it is not cheap: to find duplicates it
+    /// reads every word into memory and sorts them, so it costs the same memory
+    /// and time as the sort phase of an import.
+    pub fn summary(path: &Path) -> anyhow::Result<WordListSummary> {
+        let words = read_deduped(path)?;
+        Ok(WordListSummary {
+            words: words.total_words,
+            unique_words: words.entries.len(),
+            removed_duplicates: words.removed_duplicates(),
+            list_hash: hex::encode(words.list_hash),
+            source_hash: hex::encode(words.source_hash),
+            wordlist_id: uuid_from_bytes(&words.list_hash),
+        })
+    }
+
+    /// The import pipeline after `basedir/list.txt` is in place: de-duplicate
+    /// it, build the indices and write `meta.json`.
+    fn import_list(basedir: PathBuf, index_step: Option<usize>) -> anyhow::Result<WordList> {
+        let list_path = basedir.join("list.txt");
         let n = index_step.unwrap_or(5000);
         let index_name = PathBuf::from(format!("word_index-{n}.bin"));
         let index_path = basedir.join(&index_name);
@@ -616,7 +726,11 @@ fn parse_hash(hex_hash: &str) -> anyhow::Result<[u8; 32]> {
 /// The first 16 bytes of the SHA-256 become a UUID with version 8 (custom) and
 /// the RFC 4122 variant set.
 fn uuid_from_hash(hex_hash: &str) -> Uuid {
-    let hash = parse_hash(hex_hash).expect("list hash is validated on load");
+    uuid_from_bytes(&parse_hash(hex_hash).expect("list hash is validated on load"))
+}
+
+/// [`uuid_from_hash`] for a raw SHA-256.
+fn uuid_from_bytes(hash: &[u8; 32]) -> Uuid {
     let mut bytes = [0u8; 16];
     bytes.copy_from_slice(&hash[..16]);
     Uuid::new_v8(bytes)
@@ -722,33 +836,49 @@ pub fn create_index(wordlist: &Path, indexfile: &Path, n: usize) -> anyhow::Resu
     Ok(word_index)
 }
 
-/// Create the sorted index files in `basedir` and return the build result.
-///
-/// Words are read into a single arena buffer with one small entry per word and
-/// sorted by their bytes. Duplicate words keep the first occurrence; if any
-/// duplicates were found, the unique words are also written in first-occurrence
-/// order to a temporary file whose path is returned so the caller can replace
-/// `list.txt` with it. The output is `sorted.txt` (words, newline-delimited),
-/// `sorted_indices.bin` (`u32` original indices) and `sorted_offsets_<K>.bin`
-/// (sparse `u64` offsets every `checkpoint` words).
-///
-/// The SHA-256 of the input bytes and of the final list are computed in the
-/// same pass.
-pub(crate) fn create_sorted_list(
-    wordlist: &Path,
-    basedir: &Path,
-    checkpoint: usize,
-) -> anyhow::Result<SortedBuild> {
-    if checkpoint == 0 {
-        bail!("sorted checkpoint must be positive");
-    }
-    /// Byte range of a word in the arena plus its original index.
-    struct SortEntry {
-        offset: usize,
-        len: u32,
-        orig: u32,
+/// Byte range of a word in an arena plus its original index.
+struct SortEntry {
+    offset: usize,
+    len: u32,
+    orig: u32,
+}
+
+/// The words of a list file, sorted and de-duplicated in memory, with the
+/// hashes recorded at import. Built by [`read_deduped`].
+struct DedupedWords {
+    /// bytes of every word read, concatenated without separators
+    arena: Vec<u8>,
+    /// unique words in ascending byte order. `orig` is the word's index in the
+    /// de-duplicated list, i.e. its rank among first occurrences.
+    entries: Vec<SortEntry>,
+    /// number of words (lines) read, including duplicates
+    total_words: usize,
+    /// SHA-256 of the raw input bytes
+    source_hash: [u8; 32],
+    /// SHA-256 of the unique words in first-occurrence order, each followed by
+    /// one newline
+    list_hash: [u8; 32],
+}
+
+impl DedupedWords {
+    fn word(&self, entry: &SortEntry) -> &[u8] {
+        &self.arena[entry.offset..entry.offset + entry.len as usize]
     }
 
+    fn removed_duplicates(&self) -> usize {
+        self.total_words - self.entries.len()
+    }
+}
+
+/// Read `wordlist` into memory, sort it and drop duplicate words, keeping the
+/// first occurrence. Writes nothing.
+///
+/// Words are read into a single arena buffer with one small entry per word and
+/// sorted by `(bytes, original index)`. The SHA-256 of the input bytes and of
+/// the de-duplicated list are computed here. This is the analysis phase of
+/// import, shared by [`create_sorted_list`] and [`WordList::summary`] so both
+/// report the same counts and hashes.
+fn read_deduped(wordlist: &Path) -> anyhow::Result<DedupedWords> {
     let mut f = BufReader::new(File::open(wordlist)?);
     let mut arena: Vec<u8> = Vec::new();
     let mut entries: Vec<SortEntry> = Vec::new();
@@ -789,80 +919,126 @@ pub(crate) fn create_sorted_list(
     }
 
     entries.sort_by(|a, b| word_cmp(&arena, a, b).then(a.orig.cmp(&b.orig)));
-    let total_entries = entries.len();
+    let total_words = entries.len();
     entries.dedup_by(|a, b| word_cmp(&arena, a, b) == std::cmp::Ordering::Equal);
-    let source_hash: [u8; 32] = source_hasher.finalize().into();
-    let removed_duplicates = total_entries - entries.len();
-    let list_hash: [u8; 32] = if removed_duplicates > 0 {
-        // Write unique words in first-occurrence order, renumbering the
-        // surviving entries to match the rewritten list, then restore word
-        // order for the sorted files.
-        let parent = wordlist.parent().unwrap_or_else(|| Path::new("."));
-        let tmp = tempfile::Builder::new()
-            .prefix(".list-dedup-")
-            .tempfile_in(parent)?;
+    let list_hash: [u8; 32] = if entries.len() < total_words {
+        // Hash the unique words in first-occurrence order, renumbering the
+        // surviving entries to their index in the de-duplicated list, then
+        // restore word order.
+        entries.sort_by_key(|e| e.orig);
         let mut list_hasher = Sha256::new();
-        {
-            let mut out = BufWriter::new(tmp.as_file());
-            entries.sort_by_key(|e| e.orig);
-            for (new_index, entry) in entries.iter_mut().enumerate() {
-                let start = entry.offset;
-                let len = entry.len as usize;
-                let word = &arena[start..start + len];
-                out.write_all(word)?;
-                out.write_all(b"\n")?;
-                list_hasher.update(word);
-                list_hasher.update(b"\n");
-                entry.orig = new_index as u32;
-            }
-            out.flush()?;
+        for (new_index, entry) in entries.iter_mut().enumerate() {
+            list_hasher.update(&arena[entry.offset..entry.offset + entry.len as usize]);
+            list_hasher.update(b"\n");
+            entry.orig = new_index as u32;
         }
-        tmp.persist(wordlist).map_err(|e| e.error)?;
         entries.sort_by(|a, b| word_cmp(&arena, a, b));
         list_hasher.finalize().into()
     } else {
+        // Without duplicates the de-duplicated list is the input itself.
         canonical_hasher.finalize().into()
     };
+    Ok(DedupedWords {
+        arena,
+        entries,
+        total_words,
+        source_hash: source_hasher.finalize().into(),
+        list_hash,
+    })
+}
 
-    let words_path = basedir.join(SORTED_WORDS_FILE);
-    let indices_path = basedir.join(SORTED_INDICES_FILE);
+/// Create the sorted index files in `basedir` and return the build result.
+///
+/// The words are read and de-duplicated by [`read_deduped`]. If any
+/// duplicates were found, `wordlist` is replaced with the unique words in
+/// first-occurrence order (via a temporary file renamed into place). The
+/// output is `sorted.txt` (words, newline-delimited), `sorted_indices.bin`
+/// (`u32` original indices) and `sorted_offsets_<K>.bin` (sparse `u64` offsets
+/// every `checkpoint` words).
+pub(crate) fn create_sorted_list(
+    wordlist: &Path,
+    basedir: &Path,
+    checkpoint: usize,
+) -> anyhow::Result<SortedBuild> {
+    if checkpoint == 0 {
+        bail!("sorted checkpoint must be positive");
+    }
+    let words = read_deduped(wordlist)?;
+    if words.removed_duplicates() > 0 {
+        rewrite_deduped_list(wordlist, &words)?;
+    }
+    let meta = write_sorted_files(&words, basedir, checkpoint)?;
+    Ok(SortedBuild {
+        meta,
+        source_hash: words.source_hash,
+        list_hash: words.list_hash,
+        removed_duplicates: words.removed_duplicates(),
+    })
+}
+
+/// Replace `wordlist` with the unique words of `words` in first-occurrence
+/// order.
+fn rewrite_deduped_list(wordlist: &Path, words: &DedupedWords) -> anyhow::Result<()> {
+    // `orig` numbers the unique words 0..n in first-occurrence order, so it
+    // inverts directly into a permutation without another sort.
+    let mut order = vec![0u32; words.entries.len()];
+    for (pos, entry) in words.entries.iter().enumerate() {
+        order[entry.orig as usize] = pos as u32;
+    }
+    let parent = wordlist.parent().unwrap_or_else(|| Path::new("."));
+    let tmp = tempfile::Builder::new()
+        .prefix(".list-dedup-")
+        .tempfile_in(parent)?;
+    {
+        let mut out = BufWriter::new(tmp.as_file());
+        for pos in order {
+            out.write_all(words.word(&words.entries[pos as usize]))?;
+            out.write_all(b"\n")?;
+        }
+        out.flush()?;
+    }
+    tmp.persist(wordlist).map_err(|e| e.error)?;
+    Ok(())
+}
+
+/// Write `sorted.txt`, `sorted_indices.bin` and `sorted_offsets_<K>.bin` for
+/// `words` into `basedir`.
+fn write_sorted_files(
+    words: &DedupedWords,
+    basedir: &Path,
+    checkpoint: usize,
+) -> anyhow::Result<SortedIndexMeta> {
     let offsets_name = format!("{SORTED_OFFSETS_PREFIX}{checkpoint}.bin");
-    let offsets_path = basedir.join(&offsets_name);
-    let mut words = BufWriter::new(File::create(&words_path)?);
-    let mut indices = BufWriter::new(File::create(&indices_path)?);
-    let mut offsets = BufWriter::new(File::create(&offsets_path)?);
+    let mut words_out = BufWriter::new(File::create(basedir.join(SORTED_WORDS_FILE))?);
+    let mut indices = BufWriter::new(File::create(basedir.join(SORTED_INDICES_FILE))?);
+    let mut offsets = BufWriter::new(File::create(basedir.join(&offsets_name))?);
 
     let mut off: u64 = 0;
-    for (pos, entry) in entries.iter().enumerate() {
+    for (pos, entry) in words.entries.iter().enumerate() {
         if pos % checkpoint == 0 {
             offsets.write_all(&off.to_be_bytes())?;
         }
-        let word = &arena[entry.offset..entry.offset + entry.len as usize];
-        words.write_all(word)?;
-        words.write_all(b"\n")?;
+        let word = words.word(entry);
+        words_out.write_all(word)?;
+        words_out.write_all(b"\n")?;
         indices.write_all(&entry.orig.to_be_bytes())?;
         off += word.len() as u64 + 1;
     }
-    words.flush()?;
+    words_out.flush()?;
     indices.flush()?;
     offsets.flush()?;
 
-    let blocks = num_blocks(entries.len(), checkpoint);
-    let meta = SortedIndexMeta {
+    let unique_words = words.entries.len();
+    let blocks = num_blocks(unique_words, checkpoint);
+    Ok(SortedIndexMeta {
         words: PathBuf::from(SORTED_WORDS_FILE),
         indices: PathBuf::from(SORTED_INDICES_FILE),
         offsets: PathBuf::from(offsets_name),
         checkpoint,
-        unique_words: entries.len(),
+        unique_words,
         words_len: off,
-        indices_len: 4 * entries.len() as u64,
+        indices_len: 4 * unique_words as u64,
         offsets_len: 8 * blocks as u64,
-    };
-    Ok(SortedBuild {
-        meta,
-        source_hash,
-        list_hash,
-        removed_duplicates,
     })
 }
 
@@ -1634,5 +1810,192 @@ mod test {
         meta["list_hash"] = serde_json::Value::String("not-a-hash".to_string());
         std::fs::write(&meta_path, serde_json::to_vec(&meta).unwrap()).unwrap();
         assert!(WordList::load(dir.path().to_path_buf()).is_err());
+    }
+
+    /// Inputs covering duplicates, trailing newlines and the empty list.
+    const IMPORT_CASES: &[&[u8]] = &[
+        b"one\ntwo\nthree\n",
+        b"one\ntwo\nthree",
+        b"b\na\nb\na\nc\n",
+        b"b\na\nb\na\nc",
+        b"x\nx\nx",
+        b"",
+    ];
+
+    fn _import_from_reader(contents: &[u8]) -> (TempDir, WordList) {
+        let tempdir = tempfile::tempdir().unwrap();
+        let wl =
+            WordList::import_from_reader(contents, tempdir.path().to_path_buf(), None).unwrap();
+        (tempdir, wl)
+    }
+
+    fn _dir_listing(dir: &Path) -> Vec<std::ffi::OsString> {
+        let mut names: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn test_import_from_reader_matches_import() {
+        for contents in IMPORT_CASES {
+            let (_d1, from_file) = _import_wordlist(contents);
+            let (dir, from_reader) = _import_from_reader(contents);
+            let case = String::from_utf8_lossy(contents);
+            assert_eq!(from_reader.list_hash(), from_file.list_hash(), "{case:?}");
+            assert_eq!(
+                from_reader.source_hash(),
+                from_file.source_hash(),
+                "{case:?}"
+            );
+            assert_eq!(
+                from_reader.removed_duplicates(),
+                from_file.removed_duplicates(),
+                "{case:?}"
+            );
+            assert_eq!(from_reader.len(), from_file.len(), "{case:?}");
+            assert_eq!(
+                from_reader.wordlist_id(),
+                from_file.wordlist_id(),
+                "{case:?}"
+            );
+            assert_eq!(
+                from_reader.load_candidates(0..from_reader.len()).unwrap(),
+                from_file.load_candidates(0..from_file.len()).unwrap(),
+                "{case:?}"
+            );
+            from_reader.verify_hash().unwrap();
+            // no temporary file is left behind
+            assert!(
+                _dir_listing(dir.path())
+                    .iter()
+                    .all(|n| !n.to_string_lossy().starts_with(".list-import-")),
+                "{case:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn test_import_from_reader_known_values() {
+        let (_dir, wl) = _import_from_reader(b"b\na\nb\na\nc\n");
+        assert_eq!(wl.len(), 3);
+        assert_eq!(wl.removed_duplicates(), 2);
+        assert_eq!(
+            wl.source_hash(),
+            hex::encode(Sha256::digest(b"b\na\nb\na\nc\n"))
+        );
+        assert_eq!(wl.list_hash(), hex::encode(Sha256::digest(b"b\na\nc\n")));
+        assert_eq!(wl.find(b"c"), Some(2));
+    }
+
+    #[test]
+    fn test_import_from_reader_rejects_non_directory() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let file = tempdir.path().join("not-a-dir");
+        std::fs::write(&file, b"x").unwrap();
+        assert!(WordList::import_from_reader(&b"one\n"[..], file.clone(), None).is_err());
+        assert!(WordList::import(&file, file.clone(), None).is_err());
+        let missing = tempdir.path().join("missing");
+        assert!(WordList::import_from_reader(&b"one\n"[..], missing.clone(), None).is_err());
+        assert!(!missing.exists());
+    }
+
+    /// Yields some bytes, then fails.
+    struct FailingReader {
+        data: &'static [u8],
+    }
+
+    impl Read for FailingReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            if self.data.is_empty() {
+                return Err(std::io::Error::other("stream broke"));
+            }
+            let n = buf.len().min(self.data.len());
+            buf[..n].copy_from_slice(&self.data[..n]);
+            self.data = &self.data[n..];
+            Ok(n)
+        }
+    }
+
+    #[test]
+    fn test_import_from_reader_error_leaves_nothing_behind() {
+        let tempdir = tempfile::tempdir().unwrap();
+        let reader = FailingReader {
+            data: b"one\ntwo\nthr",
+        };
+        assert!(WordList::import_from_reader(reader, tempdir.path().to_path_buf(), None).is_err());
+        // no list.txt, no meta.json, no temporary file
+        assert!(_dir_listing(tempdir.path()).is_empty());
+    }
+
+    #[test]
+    fn test_import_from_reader_error_keeps_earlier_import() {
+        let (dir, before) = _import_wordlist(b"one\ntwo\nthree\n");
+        let list_before = std::fs::read(dir.path().join("list.txt")).unwrap();
+        let meta_before = std::fs::read(dir.path().join("meta.json")).unwrap();
+        let reader = FailingReader { data: b"four\n" };
+        assert!(WordList::import_from_reader(reader, dir.path().to_path_buf(), None).is_err());
+        assert_eq!(
+            std::fs::read(dir.path().join("list.txt")).unwrap(),
+            list_before
+        );
+        assert_eq!(
+            std::fs::read(dir.path().join("meta.json")).unwrap(),
+            meta_before
+        );
+        let after = WordList::load(dir.path().to_path_buf()).unwrap();
+        assert_eq!(after.list_hash(), before.list_hash());
+        assert_eq!(after.len(), 3);
+    }
+
+    #[test]
+    fn test_summary_matches_import() {
+        for contents in IMPORT_CASES {
+            let srcdir = tempfile::tempdir().unwrap();
+            let src = srcdir.path().join("source.txt");
+            std::fs::write(&src, contents).unwrap();
+            let listing = _dir_listing(srcdir.path());
+
+            let summary = WordList::summary(&src).unwrap();
+            // nothing was written next to the source
+            assert_eq!(_dir_listing(srcdir.path()), listing);
+            assert_eq!(std::fs::read(&src).unwrap(), *contents);
+
+            let (_dir, wl) = _import_wordlist(contents);
+            let case = String::from_utf8_lossy(contents);
+            assert_eq!(summary.unique_words, wl.len(), "{case:?}");
+            assert_eq!(
+                summary.removed_duplicates,
+                wl.removed_duplicates(),
+                "{case:?}"
+            );
+            assert_eq!(
+                summary.words,
+                summary.unique_words + summary.removed_duplicates,
+                "{case:?}"
+            );
+            assert_eq!(summary.list_hash, wl.list_hash(), "{case:?}");
+            assert_eq!(summary.source_hash, wl.source_hash(), "{case:?}");
+            assert_eq!(summary.wordlist_id, wl.wordlist_id(), "{case:?}");
+        }
+    }
+
+    #[test]
+    fn test_summary_counts() {
+        let srcdir = tempfile::tempdir().unwrap();
+        let src = srcdir.path().join("source.txt");
+        std::fs::write(&src, b"b\na\nb\na\nc").unwrap();
+        let summary = WordList::summary(&src).unwrap();
+        assert_eq!(summary.words, 5);
+        assert_eq!(summary.unique_words, 3);
+        assert_eq!(summary.removed_duplicates, 2);
+        assert_eq!(summary.list_hash, hex::encode(Sha256::digest(b"b\na\nc\n")));
+        assert_eq!(
+            summary.source_hash,
+            hex::encode(Sha256::digest(b"b\na\nb\na\nc"))
+        );
+        assert!(WordList::summary(&srcdir.path().join("missing.txt")).is_err());
     }
 }
