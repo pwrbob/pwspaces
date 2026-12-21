@@ -231,6 +231,36 @@ let subset = WordListSpace::from_ranges(wl, &[(0, 9), (50, 99)])?;
 assert_eq!(subset.index_ranges(), vec![(0, 9), (50, 99)]);
 ```
 
+The selected indices are an `IndexSet`: sorted, coalesced inclusive `u32`
+ranges with set operations. Build one incrementally or from ranges in any
+order, combine it, and turn it back into a space:
+
+```rust
+use pwspaces::{IndexSet, WordListSpace};
+
+let mut kept = IndexSet::new();
+kept.insert_range(50, 99)?;
+kept.insert_range(0, 9)?;
+let extra = IndexSet::from_ranges(&[(95, 120), (8, 12)])?;
+
+assert_eq!(kept.union(&extra).ranges(), vec![(0, 12), (50, 120)]);
+assert_eq!(kept.intersection(&extra).ranges(), vec![(8, 9), (95, 99)]);
+assert_eq!(kept.difference(&extra).ranges(), vec![(0, 7), (50, 94)]);
+assert_eq!(kept.len(), 60);
+assert!(kept.contains(75));
+
+// everything in the wordlist that is not kept
+assert_eq!(subset.indices(), &kept);
+let wl = subset.wordlist().clone();
+let removed = kept.complement(wl.len() as u64);
+let rest = WordListSpace::from_indices(wl, removed)?;
+```
+
+- `from_ranges` and `from_indices` reject indices past the end of the
+  wordlist; `from_ranges` merges unsorted and overlapping ranges.
+- `IndexSet::len()` is a `u64`; `complement(n)` is taken within `0..n`.
+- `IndexSet` serializes as `[[start,end],..]`, the same shape as `indices`.
+
 - The space references the wordlist by path; words stay on disk.
 - `get_range` maps positions through the index ranges, so a subset space
   returns its own words, not raw wordlist positions.
@@ -329,5 +359,5 @@ cargo test
 ```
 
 The crate uses `rust_decimal` for lengths, `serde`/`serde_json` for the typed
-representation, `range-set` for wordlist index sets, `sha2`/`hex` for content
+representation, `sha2`/`hex` for content
 hashes and `$HEX` encoding, and `uuid` for content-derived identities.
