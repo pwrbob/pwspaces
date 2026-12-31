@@ -24,7 +24,7 @@
 
 use crate::PasswordCandidate;
 use crate::bloom::Bloom;
-use anyhow::{anyhow, bail};
+use anyhow::{Context, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -36,8 +36,12 @@ use std::{
 };
 use uuid::Uuid;
 
+const LIST_FILE: &str = "list.txt";
+const META_FILE: &str = "meta.json";
 /// Number of sorted words covered by one checkpoint offset.
 const SORTED_CHECKPOINT: usize = 128;
+/// Default step between the words recorded in the word index.
+const DEFAULT_INDEX_STEP: usize = 5000;
 const SORTED_WORDS_FILE: &str = "sorted.txt";
 const SORTED_INDICES_FILE: &str = "sorted_indices.bin";
 const SORTED_OFFSETS_PREFIX: &str = "sorted_offsets_";
@@ -269,22 +273,32 @@ impl WordList {
     /// Import a new wordlist and create all required indices.
     ///
     /// `basedir` is an existing directory that will store the copied wordlist,
-    /// metadata and indices.
+    /// metadata and indices. It may hold an earlier import, which is replaced,
+    /// and `wordlist` may be the `list.txt` of that import.
+    ///
+    /// Words end at a newline. Carriage returns before it are dropped, so a
+    /// list with Windows line endings holds the same words as one without, and
+    /// duplicates are removed keeping the first occurrence.
+    ///
+    /// Everything is built in a temporary directory inside `basedir` and
+    /// renamed into place at the end, `meta.json` last. An import that fails
+    /// while building leaves an earlier import untouched, one that is
+    /// interrupted while renaming leaves a directory that does not load, and
+    /// files opened before the import keep their old content.
+    ///
+    /// Fails if `wordlist` is one of the files import generates in `basedir`,
+    /// such as `sorted.txt`, because it would be overwritten.
     pub fn import(
         wordlist: &Path,
         basedir: PathBuf,
         index_step: Option<usize>,
     ) -> anyhow::Result<WordList> {
-        if !basedir.is_dir() {
-            bail!("basedir {:?} is not a directory", basedir);
-        }
-        let list_path = basedir.join("list.txt");
-        // Skip the copy when the source is already the destination: copying a
-        // file onto itself truncates it.
-        if wordlist != list_path {
-            std::fs::copy(wordlist, &list_path)?;
-        }
-        Self::import_list(basedir, index_step)
+        let step = check_import_args(&basedir, index_step)?;
+        let source = File::open(wordlist)
+            .with_context(|| format!("opening wordlist {}", wordlist.display()))?;
+        check_import_source(wordlist, &basedir, step)?;
+        Self::import_stream(source, basedir, step)
+            .with_context(|| format!("importing wordlist {}", wordlist.display()))
     }
 
     /// Import a new wordlist from a stream, e.g. the output of
@@ -296,10 +310,10 @@ impl WordList {
     /// with the same bytes: same `list_hash`, `source_hash`,
     /// `removed_duplicates`, `len()` and `wordlist_id()`.
     ///
-    /// The stream is written to a temporary file in `basedir` and renamed to
-    /// `list.txt` only once it has been read to the end, so a stream that fails
-    /// midway leaves no partial `list.txt` and no `meta.json` behind, and an
-    /// earlier import in `basedir` is left untouched.
+    /// Nothing in `basedir` is replaced before the stream has been read to the
+    /// end and all indices are built, so a stream that fails midway leaves no
+    /// partial `list.txt` and no `meta.json` behind, and an earlier import in
+    /// `basedir` is left untouched.
     ///
     /// Feeding the kept candidates of a difference through a pipe or a file:
     ///
@@ -326,24 +340,12 @@ impl WordList {
     /// # }
     /// ```
     pub fn import_from_reader(
-        mut reader: impl Read,
+        reader: impl Read,
         basedir: PathBuf,
         index_step: Option<usize>,
     ) -> anyhow::Result<WordList> {
-        if !basedir.is_dir() {
-            bail!("basedir {:?} is not a directory", basedir);
-        }
-        // The temporary file is deleted when dropped on any error path.
-        let tmp = tempfile::Builder::new()
-            .prefix(".list-import-")
-            .tempfile_in(&basedir)?;
-        {
-            let mut writer = BufWriter::new(tmp.as_file());
-            std::io::copy(&mut reader, &mut writer)?;
-            writer.flush()?;
-        }
-        tmp.persist(basedir.join("list.txt")).map_err(|e| e.error)?;
-        Self::import_list(basedir, index_step)
+        let step = check_import_args(&basedir, index_step)?;
+        Self::import_stream(reader, basedir, step)
     }
 
     /// Count, de-duplicate and hash a wordlist file without importing it.
@@ -368,57 +370,26 @@ impl WordList {
         })
     }
 
-    /// The import pipeline after `basedir/list.txt` is in place: de-duplicate
-    /// it, build the indices and write `meta.json`.
-    fn import_list(basedir: PathBuf, index_step: Option<usize>) -> anyhow::Result<WordList> {
-        let list_path = basedir.join("list.txt");
-        let n = index_step.unwrap_or(5000);
-        let index_name = PathBuf::from(format!("word_index-{n}.bin"));
-        let index_path = basedir.join(&index_name);
-        // The sorted pass also de-duplicates: if the list contained duplicate
-        // words, it replaces `list.txt` with a de-duplicated version in
-        // first-occurrence order.
-        let build = create_sorted_list(&list_path, &basedir, SORTED_CHECKPOINT)?;
-        let size = create_index(&list_path, &index_path, n)?;
-        if size > u32::MAX as usize {
-            bail!("wordlist has more than u32::MAX words");
-        }
-        if size != build.meta.unique_words {
-            bail!(
-                "internal error: {size} words in the list but {} in the sorted index",
-                build.meta.unique_words
-            );
-        }
-        let list_len = metadata(&list_path)?.len();
-        let meta = WordListMeta {
-            size,
-            list_len,
-            list_hash: hex::encode(build.list_hash),
-            source_hash: hex::encode(build.source_hash),
-            removed_duplicates: build.removed_duplicates,
-            word_index_files: HashMap::from([(n, index_name)]),
-            sorted: Some(build.meta),
-        };
-        // A filter from an earlier import describes other content. The header
-        // check would reject it anyway; removing it lets `load` start a fresh
-        // background build instead of deferring it to first use.
-        match std::fs::remove_file(basedir.join(BLOOM_FILE)) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(e.into()),
-        }
-        // Write to a temporary file and rename it into place, so a crash
-        // cannot leave a half-written meta.json behind.
-        let meta_path = basedir.join("meta.json");
-        let tmp = tempfile::Builder::new()
-            .prefix(".meta-")
-            .tempfile_in(&basedir)?;
+    /// The import pipeline: build all files in a temporary directory inside
+    /// `basedir`, then move them into place.
+    fn import_stream(
+        mut reader: impl Read,
+        basedir: PathBuf,
+        step: usize,
+    ) -> anyhow::Result<WordList> {
+        // Inside `basedir`, so that the files can be renamed into place. It is
+        // deleted when dropped, on success and on every error path.
+        let staging = tempfile::Builder::new()
+            .prefix(".import-")
+            .tempdir_in(&basedir)
+            .with_context(|| format!("creating a directory in {}", basedir.display()))?;
         {
-            let mut writer = BufWriter::new(tmp.as_file());
-            serde_json::to_writer(&mut writer, &meta)?;
-            writer.flush()?;
+            let mut list = BufWriter::new(File::create(staging.path().join(LIST_FILE))?);
+            std::io::copy(&mut reader, &mut list)?;
+            list.flush()?;
         }
-        tmp.persist(&meta_path).map_err(|e| e.error)?;
+        let meta = build_import(staging.path(), step)?;
+        install_import(staging.path(), &basedir, &meta)?;
         Self::load(basedir)
     }
 
@@ -640,11 +611,11 @@ impl WordList {
             bloom.insert(&word);
         }
         words.finish()?;
-        let mut tmp = tempfile::Builder::new()
+        let mut tmp = shared_tempfile_builder()
             .prefix(".bloom-")
             .tempfile_in(&self.basedir)?;
         tmp.write_all(&bloom.encode(n, &list_hash))?;
-        tmp.flush()?;
+        tmp.as_file().sync_all()?;
         tmp.persist(&path).map_err(|e| e.error)?;
         Ok(bloom)
     }
@@ -660,6 +631,157 @@ impl WordList {
         };
         Ok(Some(SortedIndexReader::open(&self.basedir, sorted)?))
     }
+}
+
+/// Check the arguments shared by all imports, before anything is written.
+/// Returns the word index step.
+fn check_import_args(basedir: &Path, index_step: Option<usize>) -> anyhow::Result<usize> {
+    if !basedir.is_dir() {
+        bail!("basedir {basedir:?} is not a directory");
+    }
+    let step = index_step.unwrap_or(DEFAULT_INDEX_STEP);
+    if step == 0 {
+        bail!("index step must be positive");
+    }
+    Ok(step)
+}
+
+/// Refuse a source that is one of the files import generates in `basedir`.
+///
+/// Import replaces directory entries and never writes through a link, so only
+/// a source that resolves to such an entry can be lost. `list.txt` itself is
+/// fine: it is replaced by a list with the same words.
+fn check_import_source(wordlist: &Path, basedir: &Path, step: usize) -> anyhow::Result<()> {
+    let source = wordlist.canonicalize()?;
+    let dir = basedir.canonicalize()?;
+    let generated = [
+        META_FILE.to_string(),
+        BLOOM_FILE.to_string(),
+        SORTED_WORDS_FILE.to_string(),
+        SORTED_INDICES_FILE.to_string(),
+        sorted_offsets_name(SORTED_CHECKPOINT),
+        word_index_name(step),
+    ];
+    if let Some(name) = generated.iter().find(|name| source == dir.join(name)) {
+        bail!("cannot import {wordlist:?}: import would overwrite {name} in {basedir:?}");
+    }
+    Ok(())
+}
+
+fn word_index_name(step: usize) -> String {
+    format!("word_index-{step}.bin")
+}
+
+fn sorted_offsets_name(checkpoint: usize) -> String {
+    format!("{SORTED_OFFSETS_PREFIX}{checkpoint}.bin")
+}
+
+/// Turn `dir/list.txt`, a copy of the input, into a complete wordlist
+/// directory: normalise and de-duplicate it, build the indices and write
+/// `meta.json`.
+fn build_import(dir: &Path, step: usize) -> anyhow::Result<WordListMeta> {
+    let list_path = dir.join(LIST_FILE);
+    let index_name = PathBuf::from(word_index_name(step));
+    let build = create_sorted_list(&list_path, dir, SORTED_CHECKPOINT)?;
+    let size = create_index(&list_path, &dir.join(&index_name), step)?;
+    if size > u32::MAX as usize {
+        bail!("wordlist has more than u32::MAX words");
+    }
+    if size != build.meta.unique_words {
+        bail!(
+            "internal error: {size} words in the list but {} in the sorted index",
+            build.meta.unique_words
+        );
+    }
+    let meta = WordListMeta {
+        size,
+        list_len: metadata(&list_path)?.len(),
+        list_hash: hex::encode(build.list_hash),
+        source_hash: hex::encode(build.source_hash),
+        removed_duplicates: build.removed_duplicates,
+        word_index_files: HashMap::from([(step, index_name)]),
+        sorted: Some(build.meta),
+    };
+    let mut writer = BufWriter::new(File::create(dir.join(META_FILE))?);
+    serde_json::to_writer(&mut writer, &meta)?;
+    writer.flush()?;
+    Ok(meta)
+}
+
+/// Move the files of a finished import from `staging` into `basedir`.
+///
+/// The old `meta.json` goes first and the new one comes last, so at no point
+/// does a `meta.json` describe files of another import. The contents reach the
+/// disk before the renames do, so a power loss cannot leave a loadable
+/// directory with empty files either.
+fn install_import(staging: &Path, basedir: &Path, meta: &WordListMeta) -> anyhow::Result<()> {
+    let mut names = vec![Path::new(LIST_FILE)];
+    names.extend(meta.word_index_files.values().map(PathBuf::as_path));
+    if let Some(sorted) = &meta.sorted {
+        names.extend([&*sorted.words, &*sorted.indices, &*sorted.offsets]);
+    }
+    for name in names.iter().copied().chain([Path::new(META_FILE)]) {
+        sync_file(&staging.join(name))?;
+    }
+
+    remove_if_exists(&basedir.join(META_FILE))?;
+    // A filter from an earlier import describes other content. The header check
+    // would reject it anyway; removing it lets `load` start a fresh background
+    // build instead of deferring it to first use.
+    remove_if_exists(&basedir.join(BLOOM_FILE))?;
+    sync_dir(basedir);
+    for name in names {
+        rename(&staging.join(name), &basedir.join(name))?;
+    }
+    sync_dir(basedir);
+    rename(&staging.join(META_FILE), &basedir.join(META_FILE))?;
+    sync_dir(basedir);
+    Ok(())
+}
+
+fn rename(from: &Path, to: &Path) -> anyhow::Result<()> {
+    std::fs::rename(from, to).with_context(|| format!("replacing {}", to.display()))
+}
+
+fn remove_if_exists(path: &Path) -> anyhow::Result<()> {
+    match std::fs::remove_file(path) {
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+            Err(e).with_context(|| format!("removing {}", path.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
+/// Flush a file's contents to the disk.
+fn sync_file(path: &Path) -> anyhow::Result<()> {
+    // Windows can only flush a handle opened for writing.
+    File::options()
+        .write(true)
+        .open(path)
+        .and_then(|f| f.sync_all())
+        .with_context(|| format!("syncing {}", path.display()))
+}
+
+/// Flush a directory's entries to the disk. Not every platform and file system
+/// supports this, so it is best effort.
+fn sync_dir(path: &Path) {
+    let _ = File::open(path).and_then(|dir| dir.sync_all());
+}
+
+/// A builder for temporary files that end up in a wordlist directory.
+///
+/// `tempfile` makes its files private to the user, and they stay so after the
+/// rename. Wordlists are shared like any other file, so leave the permissions
+/// to the umask.
+fn shared_tempfile_builder<'a, 'b>() -> tempfile::Builder<'a, 'b> {
+    #[allow(unused_mut)]
+    let mut builder = tempfile::Builder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        builder.permissions(std::fs::Permissions::from_mode(0o666));
+    }
+    builder
 }
 
 /// Number of checkpoint offsets for `unique_words` sorted entries.
@@ -843,8 +965,8 @@ struct SortEntry {
     orig: u32,
 }
 
-/// The words of a list file, sorted and de-duplicated in memory, with the
-/// hashes recorded at import. Built by [`read_deduped`].
+/// The words of a list file, normalised, sorted and de-duplicated in memory,
+/// with the hashes recorded at import. Built by [`read_deduped`].
 struct DedupedWords {
     /// bytes of every word read, concatenated without separators
     arena: Vec<u8>,
@@ -853,6 +975,8 @@ struct DedupedWords {
     entries: Vec<SortEntry>,
     /// number of words (lines) read, including duplicates
     total_words: usize,
+    /// whether carriage returns were dropped from any line
+    stripped_cr: bool,
     /// SHA-256 of the raw input bytes
     source_hash: [u8; 32],
     /// SHA-256 of the unique words in first-occurrence order, each followed by
@@ -868,10 +992,19 @@ impl DedupedWords {
     fn removed_duplicates(&self) -> usize {
         self.total_words - self.entries.len()
     }
+
+    /// Whether the words differ from the lines of the file they were read from.
+    fn needs_rewrite(&self) -> bool {
+        self.stripped_cr || self.removed_duplicates() > 0
+    }
 }
 
 /// Read `wordlist` into memory, sort it and drop duplicate words, keeping the
 /// first occurrence. Writes nothing.
+///
+/// Carriage returns at the end of a line are not part of the word: they come
+/// from Windows line endings, and a word that keeps one matches nothing. All of
+/// them are dropped, so that importing an imported list changes nothing.
 ///
 /// Words are read into a single arena buffer with one small entry per word and
 /// sorted by `(bytes, original index)`. The SHA-256 of the input bytes and of
@@ -886,6 +1019,7 @@ fn read_deduped(wordlist: &Path) -> anyhow::Result<DedupedWords> {
     let mut offset: usize = 0;
     let mut source_hasher = Sha256::new();
     let mut canonical_hasher = Sha256::new();
+    let mut stripped_cr = false;
     loop {
         buf.clear();
         if f.read_until(b'\n', &mut buf)? == 0 {
@@ -895,6 +1029,10 @@ fn read_deduped(wordlist: &Path) -> anyhow::Result<DedupedWords> {
         let mut l = buf.len();
         if l > 0 && buf[l - 1] == b'\n' {
             l -= 1;
+        }
+        while l > 0 && buf[l - 1] == b'\r' {
+            l -= 1;
+            stripped_cr = true;
         }
         canonical_hasher.update(&buf[..l]);
         canonical_hasher.update(b"\n");
@@ -935,13 +1073,14 @@ fn read_deduped(wordlist: &Path) -> anyhow::Result<DedupedWords> {
         entries.sort_by(|a, b| word_cmp(&arena, a, b));
         list_hasher.finalize().into()
     } else {
-        // Without duplicates the de-duplicated list is the input itself.
+        // Without duplicates the canonical input is the de-duplicated list.
         canonical_hasher.finalize().into()
     };
     Ok(DedupedWords {
         arena,
         entries,
         total_words,
+        stripped_cr,
         source_hash: source_hasher.finalize().into(),
         list_hash,
     })
@@ -949,10 +1088,10 @@ fn read_deduped(wordlist: &Path) -> anyhow::Result<DedupedWords> {
 
 /// Create the sorted index files in `basedir` and return the build result.
 ///
-/// The words are read and de-duplicated by [`read_deduped`]. If any
-/// duplicates were found, `wordlist` is replaced with the unique words in
-/// first-occurrence order (via a temporary file renamed into place). The
-/// output is `sorted.txt` (words, newline-delimited), `sorted_indices.bin`
+/// The words are read and de-duplicated by [`read_deduped`]. If any duplicates
+/// or carriage returns were dropped, `wordlist` is overwritten in place with
+/// the unique words in first-occurrence order, so it must be import's own copy
+/// of the input. The output is `sorted.txt` (words, newline-delimited), `sorted_indices.bin`
 /// (`u32` original indices) and `sorted_offsets_<K>.bin` (sparse `u64` offsets
 /// every `checkpoint` words).
 pub(crate) fn create_sorted_list(
@@ -964,7 +1103,7 @@ pub(crate) fn create_sorted_list(
         bail!("sorted checkpoint must be positive");
     }
     let words = read_deduped(wordlist)?;
-    if words.removed_duplicates() > 0 {
+    if words.needs_rewrite() {
         rewrite_deduped_list(wordlist, &words)?;
     }
     let meta = write_sorted_files(&words, basedir, checkpoint)?;
@@ -976,7 +1115,7 @@ pub(crate) fn create_sorted_list(
     })
 }
 
-/// Replace `wordlist` with the unique words of `words` in first-occurrence
+/// Overwrite `wordlist` with the unique words of `words` in first-occurrence
 /// order.
 fn rewrite_deduped_list(wordlist: &Path, words: &DedupedWords) -> anyhow::Result<()> {
     // `orig` numbers the unique words 0..n in first-occurrence order, so it
@@ -985,19 +1124,12 @@ fn rewrite_deduped_list(wordlist: &Path, words: &DedupedWords) -> anyhow::Result
     for (pos, entry) in words.entries.iter().enumerate() {
         order[entry.orig as usize] = pos as u32;
     }
-    let parent = wordlist.parent().unwrap_or_else(|| Path::new("."));
-    let tmp = tempfile::Builder::new()
-        .prefix(".list-dedup-")
-        .tempfile_in(parent)?;
-    {
-        let mut out = BufWriter::new(tmp.as_file());
-        for pos in order {
-            out.write_all(words.word(&words.entries[pos as usize]))?;
-            out.write_all(b"\n")?;
-        }
-        out.flush()?;
+    let mut out = BufWriter::new(File::create(wordlist)?);
+    for pos in order {
+        out.write_all(words.word(&words.entries[pos as usize]))?;
+        out.write_all(b"\n")?;
     }
-    tmp.persist(wordlist).map_err(|e| e.error)?;
+    out.flush()?;
     Ok(())
 }
 
@@ -1008,7 +1140,7 @@ fn write_sorted_files(
     basedir: &Path,
     checkpoint: usize,
 ) -> anyhow::Result<SortedIndexMeta> {
-    let offsets_name = format!("{SORTED_OFFSETS_PREFIX}{checkpoint}.bin");
+    let offsets_name = sorted_offsets_name(checkpoint);
     let mut words_out = BufWriter::new(File::create(basedir.join(SORTED_WORDS_FILE))?);
     let mut indices = BufWriter::new(File::create(basedir.join(SORTED_INDICES_FILE))?);
     let mut offsets = BufWriter::new(File::create(basedir.join(&offsets_name))?);
@@ -1997,5 +2129,222 @@ mod test {
             hex::encode(Sha256::digest(b"b\na\nb\na\nc"))
         );
         assert!(WordList::summary(&srcdir.path().join("missing.txt")).is_err());
+    }
+
+    /// The entries of a wordlist directory imported with step 2.
+    fn _reimport_dir(contents: &[u8]) -> (TempDir, WordList) {
+        let dir = tempfile::tempdir().unwrap();
+        let wl = WordList::import_from_reader(contents, dir.path().to_path_buf(), Some(2)).unwrap();
+        // Let the background filter build finish, so that nothing else writes
+        // to the directory during the test.
+        wl.bloom().unwrap();
+        (dir, wl)
+    }
+
+    fn _words(wl: &WordList) -> Vec<PasswordCandidate> {
+        wl.load_candidates(0..wl.len()).unwrap()
+    }
+
+    #[test]
+    fn test_reimport_from_own_directory_under_any_spelling() {
+        let (dir, wl) = _reimport_dir(b"one\ntwo\nthree\n");
+        let words = _words(&wl);
+        let base = dir.path();
+        let name = base.file_name().unwrap();
+        std::fs::create_dir(base.join("sub")).unwrap();
+        let mut spellings = vec![
+            base.join("list.txt"),
+            base.join("./list.txt"),
+            base.join("sub/../list.txt"),
+            base.join("..").join(name).join("list.txt"),
+        ];
+        let links = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        {
+            let link = links.path().join("symlink.txt");
+            std::os::unix::fs::symlink(base.join("list.txt"), &link).unwrap();
+            spellings.push(link);
+        }
+        let hard = links.path().join("hard.txt");
+        if std::fs::hard_link(base.join("list.txt"), &hard).is_ok() {
+            spellings.push(hard);
+        }
+        for source in spellings {
+            let again = WordList::import(&source, base.to_path_buf(), Some(2)).unwrap();
+            assert_eq!(_words(&again), words, "{source:?}");
+            again.verify_hash().unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_import_does_not_write_through_a_symlinked_list() {
+        let outside = tempfile::tempdir().unwrap();
+        let original = outside.path().join("rockyou.txt");
+        std::fs::write(&original, b"b\na\nb\n").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(&original, dir.path().join("list.txt")).unwrap();
+
+        let wl = WordList::import(&original, dir.path().to_path_buf(), None).unwrap();
+        assert_eq!(_words(&wl), vec![b"b".to_vec(), b"a".to_vec()]);
+        assert_eq!(std::fs::read(&original).unwrap(), b"b\na\nb\n");
+    }
+
+    #[test]
+    fn test_import_refuses_generated_files_as_source() {
+        let (dir, wl) = _reimport_dir(b"zebra\napple\nkiwi\n");
+        for name in [
+            "sorted.txt",
+            "sorted_indices.bin",
+            "sorted_offsets_128.bin",
+            "word_index-2.bin",
+            "meta.json",
+            "bloom.bin",
+        ] {
+            let source = dir.path().join(name);
+            let before = std::fs::read(&source).unwrap();
+            let err = WordList::import(&source, dir.path().to_path_buf(), Some(2)).unwrap_err();
+            assert!(err.to_string().contains(name), "{err}");
+            assert_eq!(std::fs::read(&source).unwrap(), before, "{name}");
+        }
+        wl.verify_hash().unwrap();
+
+        // the same file is a normal source for another directory
+        let other = tempfile::tempdir().unwrap();
+        let sorted = dir.path().join("sorted.txt");
+        let wl = WordList::import(&sorted, other.path().to_path_buf(), None).unwrap();
+        assert_eq!(wl.len(), 3);
+    }
+
+    #[test]
+    fn test_import_with_step_zero_keeps_earlier_import() {
+        let (dir, before) = _reimport_dir(b"one\ntwo\n");
+        let listing = _dir_listing(dir.path());
+        let src = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(src.path(), b"six\nten\n").unwrap();
+        assert!(WordList::import(src.path(), dir.path().to_path_buf(), Some(0)).is_err());
+        assert!(
+            WordList::import_from_reader(&b"x\n"[..], dir.path().to_path_buf(), Some(0)).is_err()
+        );
+        assert_eq!(_dir_listing(dir.path()), listing);
+        let after = WordList::load(dir.path().to_path_buf()).unwrap();
+        assert_eq!(_words(&after), _words(&before));
+        after.verify_hash().unwrap();
+    }
+
+    #[test]
+    fn test_interrupted_install_does_not_load() {
+        // A re-import with the same lengths, stopped after each step: the
+        // directory must load as the old list, as the new one or not at all.
+        let new = tempfile::tempdir().unwrap();
+        std::fs::write(new.path().join("list.txt"), b"500000\n500001\n").unwrap();
+        let meta = build_import(new.path(), 2).unwrap();
+
+        // Block one rename at a time with a non-empty directory of that name.
+        let sorted = meta.sorted.as_ref().unwrap();
+        for blocked in [&*sorted.words, &*sorted.indices, &*sorted.offsets] {
+            let (dir, _) = _reimport_dir(b"000000\n000001\n");
+            let target = dir.path().join(blocked);
+            std::fs::remove_file(&target).unwrap();
+            std::fs::create_dir(&target).unwrap();
+            std::fs::write(target.join("x"), b"").unwrap();
+
+            let staging = tempfile::tempdir_in(dir.path()).unwrap();
+            for entry in std::fs::read_dir(new.path()).unwrap() {
+                let entry = entry.unwrap();
+                std::fs::copy(entry.path(), staging.path().join(entry.file_name())).unwrap();
+            }
+            assert!(install_import(staging.path(), dir.path(), &meta).is_err());
+            assert!(!dir.path().join("meta.json").exists(), "{blocked:?}");
+            assert!(WordList::load(dir.path().to_path_buf()).is_err());
+        }
+    }
+
+    #[test]
+    fn test_reimport_does_not_disturb_open_streams() {
+        let old: String = (0..5000).map(|i| format!("old{i}\n")).collect();
+        let (dir, wl) = _reimport_dir(old.as_bytes());
+        let mut stream = wl.stream_candidates(0..wl.len()).unwrap();
+        let mut sorted = wl.stream_sorted().unwrap().unwrap();
+        let mut words: Vec<_> = stream.by_ref().take(100).collect();
+        let mut pairs: Vec<_> = sorted.by_ref().take(100).map(|r| r.unwrap()).collect();
+
+        let new: String = (0..9000).map(|i| format!("a-new-word{i}\n")).collect();
+        WordList::import_from_reader(new.as_bytes(), dir.path().to_path_buf(), Some(2)).unwrap();
+
+        words.extend(stream.by_ref());
+        stream.finish().unwrap();
+        assert_eq!(words.len(), 5000);
+        assert!(words.iter().all(|w| w.starts_with(b"old")));
+        pairs.extend(sorted.map(|r| r.unwrap()));
+        assert_eq!(pairs.len(), 5000);
+        assert!(pairs.iter().all(|(w, _)| w.starts_with(b"old")));
+    }
+
+    #[test]
+    fn test_import_drops_carriage_returns() {
+        let (dir, wl) = _import_wordlist(b"abc\r\nletmein\r\nabc\n\r\nx\ry\r\r\nlast\r");
+        let expected: Vec<&[u8]> = vec![b"abc", b"letmein", b"", b"x\ry", b"last"];
+        assert_eq!(_words(&wl), expected);
+        assert_eq!(wl.find(b"letmein"), Some(1));
+        assert_eq!(wl.removed_duplicates(), 1);
+        assert_eq!(
+            std::fs::read(dir.path().join("list.txt")).unwrap(),
+            b"abc\nletmein\n\nx\ry\nlast\n"
+        );
+        wl.verify_hash().unwrap();
+
+        // the same list with Unix line endings is the same wordlist
+        let (_dir, unix) = _import_wordlist(b"abc\nletmein\nabc\n\nx\ry\nlast\n");
+        assert_eq!(unix.wordlist_id(), wl.wordlist_id());
+
+        // importing the result changes nothing
+        let again =
+            WordList::import(&dir.path().join("list.txt"), dir.path().to_path_buf(), None).unwrap();
+        assert_eq!(again.wordlist_id(), wl.wordlist_id());
+        assert_eq!(again.source_hash(), again.list_hash());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_imported_files_follow_the_umask() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| metadata(path).unwrap().permissions().mode() & 0o777;
+        let srcdir = tempfile::tempdir().unwrap();
+        let plain = srcdir.path().join("plain");
+        std::fs::write(&plain, b"").unwrap();
+
+        // Duplicates make import rewrite list.txt; the source is read-only.
+        let src = srcdir.path().join("src.txt");
+        std::fs::write(&src, b"a\nb\na\n").unwrap();
+        std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o444)).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        for _ in 0..2 {
+            let wl = WordList::import(&src, dir.path().to_path_buf(), Some(2)).unwrap();
+            wl.bloom().unwrap();
+        }
+        for name in _dir_listing(dir.path()) {
+            let path = dir.path().join(&name);
+            if !name.to_string_lossy().starts_with('.') {
+                assert_eq!(mode(&path), mode(&plain), "{name:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_import_leaves_no_staging_directory() {
+        let (dir, _wl) = _reimport_dir(b"b\na\nb\n");
+        assert_eq!(
+            _dir_listing(dir.path()),
+            [
+                "bloom.bin",
+                "list.txt",
+                "meta.json",
+                "sorted.txt",
+                "sorted_indices.bin",
+                "sorted_offsets_128.bin",
+                "word_index-2.bin"
+            ]
+        );
     }
 }

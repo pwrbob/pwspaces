@@ -179,19 +179,30 @@ rockyou/
 
 Import pipeline:
 
-1. copy the input to `list.txt` (skipped if it is already there);
-2. read it once into memory, sort by `(word, original index)`, drop duplicate
-   runs keeping the first occurrence, and compute both hashes;
-3. if duplicates were removed, rewrite `list.txt` in first-occurrence order;
-4. write the sorted files and the per-N word index;
-5. write `meta.json` (via a temporary file renamed into place).
+1. copy the input into a temporary directory inside the wordlist directory;
+2. read it once into memory, drop carriage returns at line ends, sort by
+   `(word, original index)`, drop duplicate runs keeping the first occurrence,
+   and compute both hashes;
+3. if that changed anything, rewrite the copy in first-occurrence order;
+4. write the sorted files, the per-N word index and `meta.json`;
+5. flush everything to disk, remove the old `meta.json`, and rename the files
+   into place with the new `meta.json` last.
+
+A failure in steps 1 to 4 leaves an earlier import untouched. An interruption
+during step 5 leaves a directory without `meta.json`, which does not load; the
+import has to be repeated. Files that are already open keep their old content.
+A list may be re-imported from its own `list.txt`, but not from another file
+that import generates in the same directory.
+
+Lists with Windows line endings give the same words, and the same
+`wordlist_id`, as lists with Unix line endings. A word can therefore not end in
+a carriage return.
 
 `WordList::import_from_reader(reader, basedir, index_step)` runs the same
 pipeline on a stream, for example the kept candidates of `difference` written
-one per line into a file or pipe. The stream goes to a temporary file in
-`basedir` that becomes `list.txt` only once the stream has ended, so a failed
-stream leaves neither `list.txt` nor `meta.json` behind. The result is identical
-to importing a file with the same bytes.
+one per line into a file or pipe. A failed stream leaves neither `list.txt` nor
+`meta.json` behind. The result is identical to importing a file with the same
+bytes.
 
 `WordList::summary(path)` returns what an import would record (`words`
 including duplicates, `unique_words`, `removed_duplicates`, both hashes and the
