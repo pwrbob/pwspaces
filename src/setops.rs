@@ -25,13 +25,20 @@
 //! Containment and disjointness between the base and a coverage are discovered
 //! as a byproduct and reported in [`DifferenceStats::facts`]; callers decide
 //! whether to persist them.
+//!
+//! [`intersection`] finds the words two wordlist spaces have in common and
+//! reports them as index ranges into each wordlist ([`IntersectionStats`]), so
+//! `A = (A \ B) ⊔ (A ∩ B)` can be expressed without materialising words. It is
+//! one sorted merge over both `sorted.txt` files with a one-bit-per-word map
+//! per side; both wordlists must have a sorted index.
 
 use crate::bloom::Bloom;
 use crate::space::{CartesianSet, CharSet};
-use crate::wordlist::SortedIndexReader;
+use crate::wordlist::{SortedIndexReader, SortedWordIter};
 use crate::{CandidateSpace, ConcreteSpace, PasswordCandidate, WordListSpace};
 use anyhow::anyhow;
 use rust_decimal::Decimal;
+use std::cmp::Ordering;
 use std::collections::HashSet;
 use std::iter::Peekable;
 
@@ -112,7 +119,7 @@ struct PredCov<'a> {
     base_hits: u64,
 }
 
-/// A one-bit-per-word kept map over the base wordlist (by original index).
+/// A one-bit-per-word map over a wordlist (by original index).
 struct WordBitmap {
     bits: Vec<u64>,
 }
@@ -130,6 +137,32 @@ impl WordBitmap {
 
     fn get(&self, i: u32) -> bool {
         self.bits[(i / 64) as usize] & (1u64 << (i % 64)) != 0
+    }
+
+    /// The set bits as ascending, coalesced `(start, end)` inclusive ranges.
+    fn to_ranges(&self) -> Vec<(u32, u32)> {
+        let mut out: Vec<(u32, u32)> = Vec::new();
+        for (wi, &word) in self.bits.iter().enumerate() {
+            let mut w = word;
+            while w != 0 {
+                // a run of `run` set bits starting at bit `start`
+                let start = w.trailing_zeros();
+                let run = (!(w >> start)).trailing_zeros();
+                let first = (wi * 64) as u32 + start;
+                let last = first + (run - 1);
+                match out.last_mut() {
+                    Some(prev) if prev.1 + 1 == first => prev.1 = last,
+                    _ => out.push((first, last)),
+                }
+                let consumed = start + run;
+                w = if consumed >= 64 {
+                    0
+                } else {
+                    w & (!0u64 << consumed)
+                };
+            }
+        }
+        out
     }
 }
 
@@ -576,6 +609,83 @@ fn enumerated_difference(
     }
 
     Ok(stats)
+}
+
+/// The outcome of [`intersection`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IntersectionStats {
+    /// Words present in both spaces.
+    pub count: u64,
+    /// Positions of the common words in `a`'s wordlist: inclusive,
+    /// ascending, coalesced ranges.
+    pub in_a: Vec<(u32, u32)>,
+    /// Positions of the common words in `b`'s wordlist: inclusive,
+    /// ascending, coalesced ranges.
+    pub in_b: Vec<(u32, u32)>,
+}
+
+/// The next sorted `(word, index)` of `iter` that lies in `space`.
+fn next_in_space(
+    iter: &mut SortedWordIter,
+    space: &WordListSpace,
+) -> anyhow::Result<Option<(PasswordCandidate, u32)>> {
+    for item in iter.by_ref() {
+        let (word, idx) = item?;
+        if space.indices_contain(idx) {
+            return Ok(Some((word, idx)));
+        }
+    }
+    Ok(None)
+}
+
+/// Words present in both `a` and `b`.
+///
+/// The common words are reported as positions in each side's wordlist, so
+/// `a` splits into `a \ b` and `a ∩ b` without materialising any word:
+/// `WordListSpace::from_ranges(a.wordlist().clone(), &stats.in_a)` and the
+/// same for `b` describe the same set of words. Only the index ranges of each
+/// space are considered, so subset views work, and both sides may be views
+/// of the same wordlist.
+///
+/// Both wordlists must have a sorted index; membership is exact. The work is
+/// one sorted merge, and memory is one bit per word of each wordlist.
+pub fn intersection(a: &WordListSpace, b: &WordListSpace) -> anyhow::Result<IntersectionStats> {
+    let sorted = |ws: &WordListSpace, side: &str| -> anyhow::Result<SortedWordIter> {
+        ws.wordlist().stream_sorted()?.ok_or_else(|| {
+            anyhow!(
+                "wordlist {} ({side} side of the intersection) has no sorted index; re-import it",
+                ws.wordlist().basedir().display()
+            )
+        })
+    };
+    let mut a_words = sorted(a, "first")?;
+    let mut b_words = sorted(b, "second")?;
+
+    let mut in_a = WordBitmap::new(a.wordlist().len());
+    let mut in_b = WordBitmap::new(b.wordlist().len());
+    let mut count: u64 = 0;
+
+    let mut next_a = next_in_space(&mut a_words, a)?;
+    let mut next_b = next_in_space(&mut b_words, b)?;
+    while let (Some((wa, ia)), Some((wb, ib))) = (&next_a, &next_b) {
+        match wa.cmp(wb) {
+            Ordering::Less => next_a = next_in_space(&mut a_words, a)?,
+            Ordering::Greater => next_b = next_in_space(&mut b_words, b)?,
+            Ordering::Equal => {
+                in_a.set(*ia);
+                in_b.set(*ib);
+                count += 1;
+                next_a = next_in_space(&mut a_words, a)?;
+                next_b = next_in_space(&mut b_words, b)?;
+            }
+        }
+    }
+
+    Ok(IntersectionStats {
+        count,
+        in_a: in_a.to_ranges(),
+        in_b: in_b.to_ranges(),
+    })
 }
 
 #[cfg(test)]
@@ -1111,5 +1221,260 @@ d",
         assert!(out.is_empty());
         assert_eq!(stats.base_count, Decimal::ZERO);
         assert!(stats.facts.is_empty());
+    }
+    // ---- intersection ----
+
+    /// `(index, word)` for every word of the space, in index order.
+    fn indexed_words(ws: &WordListSpace) -> Vec<(u32, PasswordCandidate)> {
+        let mut out = Vec::new();
+        for (start, end) in ws.index_ranges() {
+            let mut stream = ws
+                .wordlist()
+                .stream_candidates(start as usize..end as usize + 1)
+                .unwrap();
+            out.extend((start..).zip(stream.by_ref()));
+            stream.finish().unwrap();
+        }
+        out
+    }
+
+    fn coalesce(indices: &[u32]) -> Vec<(u32, u32)> {
+        let mut out: Vec<(u32, u32)> = Vec::new();
+        for &i in indices {
+            match out.last_mut() {
+                Some(last) if last.1 + 1 == i => last.1 = i,
+                _ => out.push((i, i)),
+            }
+        }
+        out
+    }
+
+    /// The intersection computed naively from the words of both spaces.
+    fn brute_intersection(a: &WordListSpace, b: &WordListSpace) -> IntersectionStats {
+        let a_words = indexed_words(a);
+        let b_words = indexed_words(b);
+        let a_set: HashSet<&PasswordCandidate> = a_words.iter().map(|(_, w)| w).collect();
+        let b_set: HashSet<&PasswordCandidate> = b_words.iter().map(|(_, w)| w).collect();
+        let in_a: Vec<u32> = a_words
+            .iter()
+            .filter(|(_, w)| b_set.contains(w))
+            .map(|(i, _)| *i)
+            .collect();
+        let in_b: Vec<u32> = b_words
+            .iter()
+            .filter(|(_, w)| a_set.contains(w))
+            .map(|(i, _)| *i)
+            .collect();
+        IntersectionStats {
+            count: in_a.len() as u64,
+            in_a: coalesce(&in_a),
+            in_b: coalesce(&in_b),
+        }
+    }
+
+    fn ranges_len(ranges: &[(u32, u32)]) -> u64 {
+        ranges.iter().map(|&(s, e)| (e - s) as u64 + 1).sum()
+    }
+
+    fn sorted_words(ws: &WordListSpace) -> Vec<PasswordCandidate> {
+        let mut words: Vec<PasswordCandidate> = ws.iter().collect();
+        words.sort();
+        words
+    }
+
+    /// Check the invariants every intersection result must satisfy.
+    fn check_intersection(a: &WordListSpace, b: &WordListSpace) -> IntersectionStats {
+        let stats = intersection(a, b).unwrap();
+        assert_eq!(stats.count, ranges_len(&stats.in_a));
+        assert_eq!(stats.count, ranges_len(&stats.in_b));
+        let in_a = subset(a.wordlist(), &stats.in_a);
+        let in_b = subset(b.wordlist(), &stats.in_b);
+        assert_eq!(sorted_words(&in_a), sorted_words(&in_b));
+        // ascending and coalesced
+        for ranges in [&stats.in_a, &stats.in_b] {
+            for pair in ranges.windows(2) {
+                assert!(pair[0].1 + 1 < pair[1].0, "not coalesced: {ranges:?}");
+            }
+        }
+        assert_eq!(stats, brute_intersection(a, b));
+        stats
+    }
+
+    #[test]
+    fn test_intersection_partial_overlap() {
+        let (_dir, wl) = import(b"a\nb\nc\nd\ne");
+        let (_dir2, wl2) = import(b"e\nx\nb\nc\ny");
+        let stats = check_intersection(&full(&wl), &full(&wl2));
+        assert_eq!(stats.count, 3);
+        assert_eq!(stats.in_a, vec![(1, 2), (4, 4)]);
+        assert_eq!(stats.in_b, vec![(0, 0), (2, 3)]);
+    }
+
+    #[test]
+    fn test_intersection_disjoint_is_empty() {
+        let (_dir, wl) = import(b"apple\nbanana");
+        let (_dir2, wl2) = import(b"cherry\ndate");
+        let stats = check_intersection(&full(&wl), &full(&wl2));
+        assert_eq!(
+            stats,
+            IntersectionStats {
+                count: 0,
+                in_a: vec![],
+                in_b: vec![],
+            }
+        );
+    }
+
+    #[test]
+    fn test_intersection_identical_lists_cover_everything() {
+        let (_dir, wl) = import(b"one\ntwo\nthree\nfour");
+        let (_dir2, wl2) = import(b"one\ntwo\nthree\nfour");
+        let stats = check_intersection(&full(&wl), &full(&wl2));
+        assert_eq!(stats.count, 4);
+        assert_eq!(stats.in_a, vec![(0, 3)]);
+        assert_eq!(stats.in_b, vec![(0, 3)]);
+
+        // same words in a different order
+        let (_dir3, wl3) = import(b"four\nthree\none\ntwo");
+        let stats = check_intersection(&full(&wl), &full(&wl3));
+        assert_eq!(stats.count, 4);
+        assert_eq!(stats.in_a, vec![(0, 3)]);
+        assert_eq!(stats.in_b, vec![(0, 3)]);
+    }
+
+    #[test]
+    fn test_intersection_same_wordlist_on_both_sides() {
+        let (_dir, wl) = import(b"a\nb\nc\nd\ne\nf");
+        let stats = check_intersection(&full(&wl), &full(&wl));
+        assert_eq!(stats.in_a, vec![(0, 5)]);
+        assert_eq!(stats.in_b, vec![(0, 5)]);
+
+        // overlapping views of one wordlist
+        let stats = check_intersection(&subset(&wl, &[(0, 3)]), &subset(&wl, &[(2, 5)]));
+        assert_eq!(stats.count, 2);
+        assert_eq!(stats.in_a, vec![(2, 3)]);
+        assert_eq!(stats.in_b, vec![(2, 3)]);
+    }
+
+    #[test]
+    fn test_intersection_respects_subset_views() {
+        let (_dir, wl) = import(b"a\nb\nc\nd\ne");
+        let (_dir2, wl2) = import(b"a\nb\nc\nd\ne");
+        // A only covers b, c and e; matches outside are excluded.
+        let a = subset(&wl, &[(1, 2), (4, 4)]);
+        let stats = check_intersection(&a, &full(&wl2));
+        assert_eq!(stats.count, 3);
+        assert_eq!(stats.in_a, vec![(1, 2), (4, 4)]);
+        assert_eq!(stats.in_b, vec![(1, 2), (4, 4)]);
+
+        // B restricted as well
+        let b = subset(&wl2, &[(0, 1)]);
+        let stats = check_intersection(&a, &b);
+        assert_eq!(stats.count, 1);
+        assert_eq!(stats.in_a, vec![(1, 1)]);
+        assert_eq!(stats.in_b, vec![(1, 1)]);
+    }
+
+    #[test]
+    fn test_intersection_empty_sides() {
+        let (_dir, wl) = import(b"");
+        let (_dir2, wl2) = import(b"a\nb");
+        let stats = check_intersection(&full(&wl), &full(&wl2));
+        assert_eq!(stats.count, 0);
+        let stats = check_intersection(&subset(&wl2, &[]), &full(&wl2));
+        assert_eq!(stats.count, 0);
+    }
+
+    #[test]
+    fn test_intersection_missing_sorted_index_is_an_error() {
+        let (_dir, wl) = import(b"one\ntwo");
+        let (_dir2, wl2) = handmade(b"one\ntwo\n");
+        let err = intersection(&full(&wl2), &full(&wl)).unwrap_err();
+        assert!(err.to_string().contains("no sorted index"), "{err}");
+        let err = intersection(&full(&wl), &full(&wl2)).unwrap_err();
+        assert!(err.to_string().contains("no sorted index"), "{err}");
+    }
+
+    /// A deterministic pseudo-random generator (64-bit LCG).
+    struct Lcg(u64);
+
+    impl Lcg {
+        fn next(&mut self, bound: u64) -> u64 {
+            self.0 = self
+                .0
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            (self.0 >> 33) % bound
+        }
+
+        /// A newline-separated list of short words over a small alphabet, so
+        /// that lists overlap and contain duplicates.
+        fn wordlist(&mut self, lines: usize) -> Vec<u8> {
+            let mut out = Vec::new();
+            for _ in 0..lines {
+                let len = 1 + self.next(3);
+                for _ in 0..len {
+                    out.push(b"abcd"[self.next(4) as usize]);
+                }
+                out.push(b'\n');
+            }
+            out
+        }
+
+        /// Random disjoint ranges within `0..len`.
+        fn ranges(&mut self, len: usize) -> Vec<(u32, u32)> {
+            let mut out = Vec::new();
+            let mut i = 0u32;
+            while (i as usize) < len {
+                let start = i + self.next(4) as u32;
+                let end = start + self.next(6) as u32;
+                if end as usize >= len {
+                    break;
+                }
+                out.push((start, end));
+                i = end + 2;
+            }
+            out
+        }
+    }
+
+    #[test]
+    fn test_intersection_matches_brute_force() {
+        let mut rng = Lcg(42);
+        for round in 0..8 {
+            let (_dir, wl) = import(&rng.wordlist(40 + round * 25));
+            let (_dir2, wl2) = import(&rng.wordlist(30 + round * 30));
+            check_intersection(&full(&wl), &full(&wl2));
+            check_intersection(&full(&wl2), &full(&wl));
+            let a = subset(&wl, &rng.ranges(wl.len()));
+            let b = subset(&wl2, &rng.ranges(wl2.len()));
+            check_intersection(&a, &full(&wl2));
+            check_intersection(&full(&wl), &b);
+            check_intersection(&a, &b);
+            check_intersection(&a, &subset(&wl, &rng.ranges(wl.len())));
+        }
+    }
+
+    #[test]
+    fn test_bitmap_to_ranges_across_word_boundaries() {
+        let mut bm = WordBitmap::new(300);
+        let set: Vec<u32> = [0, 1, 2, 62, 63, 64, 65, 127, 128, 200]
+            .into_iter()
+            .chain(130..=260)
+            .chain([299])
+            .collect();
+        for &i in &set {
+            bm.set(i);
+        }
+        let mut sorted = set.clone();
+        sorted.sort();
+        sorted.dedup();
+        assert_eq!(bm.to_ranges(), coalesce(&sorted));
+        assert_eq!(WordBitmap::new(10).to_ranges(), vec![]);
+        let mut all = WordBitmap::new(128);
+        for i in 0..128 {
+            all.set(i);
+        }
+        assert_eq!(all.to_ranges(), vec![(0, 127)]);
     }
 }

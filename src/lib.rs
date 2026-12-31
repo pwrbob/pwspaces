@@ -11,7 +11,9 @@ pub mod space;
 pub mod wordlist;
 
 pub use bloom::Bloom;
-pub use setops::{DifferenceStats, Fact, FactRelation, FactSide, difference};
+pub use setops::{
+    DifferenceStats, Fact, FactRelation, FactSide, IntersectionStats, difference, intersection,
+};
 pub use space::CartesianSpace;
 pub use space::CharSet;
 pub use space::ConcreteSpace;
