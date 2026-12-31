@@ -13,7 +13,9 @@ pub(crate) const ALPH_SPECIAL: &str = " !\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~";
 pub(crate) const ALPH_ALLPRINTABLE: &str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz !\"#$%&'()*+,-./:;<=>?@[\\]^_`{|}~";
 
 /// Byte-membership bitset of a set of bytes (bytes are in 0..=255).
-fn membership(bytes: &[u8]) -> [u64; 4] {
+pub(crate) type ByteMask = [u64; 4];
+
+fn membership(bytes: &[u8]) -> ByteMask {
     let mut bits = [0u64; 4];
     for &b in bytes {
         bits[b as usize >> 6] |= 1u64 << (b & 63);
@@ -81,7 +83,7 @@ pub enum CharSet {
 /// order and named variants equal custom sets with the same bytes.
 impl PartialEq for CharSet {
     fn eq(&self, other: &Self) -> bool {
-        membership(self.get_alph_bytes()) == membership(other.get_alph_bytes())
+        self.mask() == other.mask()
     }
 }
 
@@ -113,6 +115,11 @@ impl CharSet {
             CharSet::HexUpper => ALPH_HEX_UPPER.as_bytes(),
             CharSet::Custom(x) => x.as_slice(),
         }
+    }
+
+    /// The bytes of the set as a bitset, for fast comparisons.
+    pub(crate) fn mask(&self) -> ByteMask {
+        membership(self.get_alph_bytes())
     }
 
     pub fn iter(&self) -> CharSetIter {
