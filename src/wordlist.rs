@@ -2,11 +2,11 @@
 //!
 //! A wordlist is a directory containing:
 //! - `list.txt`: one word per line, in original order
-//! - `meta.json`: [`WordListMeta`] with the word count, file lengths and the
+//! - `meta.json`: the word count, file lengths and the
 //!   names of the generated index files
 //! - `word_index-<N>.bin`: `u64` byte offsets of every `N`-th word in `list.txt`
 //! - `sorted.txt`, `sorted_indices.bin`, `sorted_offsets_<K>.bin`: the sorted
-//!   index (see [`create_sorted_list`])
+//!   index (see below)
 //!
 //! Sorted index layout:
 //! - `sorted.txt` holds the unique words in ascending byte order, one per line,

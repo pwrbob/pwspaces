@@ -15,8 +15,8 @@ use super::hexbytes;
 /// so a space never yields the same candidate twice.
 ///
 /// Serializes as `{"words": ["password", "admin", "$HEX[8090a0]"]}`. Bytes that
-/// are not lossless, unambiguous UTF-8 are hex-encoded using the shared
-/// [`super::hexbytes`] convention.
+/// are not lossless, unambiguous UTF-8 are hex-encoded as `$HEX[..]`, like
+/// the bytes of a custom [`CharSet`](crate::CharSet).
 #[derive(Debug, Clone)]
 pub struct InlineWordListSpace {
     words: Vec<PasswordCandidate>,
