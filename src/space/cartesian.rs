@@ -8,6 +8,9 @@ use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::ops::Range;
 
+/// A Cartesian product as one bitset per dimension.
+pub(crate) type ProductMask = Vec<ByteMask>;
+
 /// A set of password candidates formed by the Cartesian product of multiple [`CharSet`]s.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CartesianSet(Vec<CharSet>);
@@ -64,7 +67,7 @@ impl CartesianSet {
     }
 
     /// The bitset of every dimension.
-    fn masks(&self) -> Vec<ByteMask> {
+    pub(crate) fn masks(&self) -> ProductMask {
         self.0.iter().map(CharSet::mask).collect()
     }
 
@@ -217,22 +220,21 @@ pub struct CartesianSpace {
     sets: Vec<CartesianSet>,
 }
 
-/// Number of candidates two Cartesian products have in common.
+/// The candidates two Cartesian products have in common, or `None` if there are
+/// none.
 ///
 /// The intersection of two products of the same arity is the product of the
 /// pairwise charset intersections; products of different arity share nothing.
-/// At most the size of either product, so it cannot overflow for members of a
-/// space.
-fn intersection_size(a: &[ByteMask], b: &[ByteMask]) -> Decimal {
-    if !masks_intersect(a, b) {
-        return Decimal::ZERO;
-    }
-    a.iter()
-        .zip(b)
-        .map(|(x, y)| {
-            let common: u32 = mask_and(x, y).iter().map(|bits| bits.count_ones()).sum();
-            Decimal::from(common)
-        })
+pub(crate) fn intersect(a: &[ByteMask], b: &[ByteMask]) -> Option<ProductMask> {
+    masks_intersect(a, b).then(|| a.iter().zip(b).map(|(x, y)| mask_and(x, y)).collect())
+}
+
+/// Number of candidates in a product. It must not exceed `Decimal::MAX`, which
+/// holds for every member of a space and its intersections.
+pub(crate) fn product_size(masks: &[ByteMask]) -> Decimal {
+    masks
+        .iter()
+        .map(|mask| Decimal::from(mask.iter().map(|bits| bits.count_ones()).sum::<u32>()))
         .product()
 }
 
@@ -253,7 +255,10 @@ impl PartialEq for CartesianSpace {
             .sets
             .iter()
             .map(CartesianSet::masks)
-            .map(|a| -> Decimal { theirs.iter().map(|b| intersection_size(&a, b)).sum() })
+            .map(|a| -> Decimal {
+                let common = theirs.iter().filter_map(|b| intersect(&a, b));
+                common.map(|c| product_size(&c)).sum()
+            })
             .sum();
         common == len
     }

@@ -343,7 +343,7 @@ returns statistics:
 - `base_count`, `kept_count`;
 - `skipped`: coverage indexes that could not be applied (only a wordlist
   coverage without a sorted index); the result is then a superset of the true
-  difference, never a subset;
+  difference, never a subset. It is empty if nothing was kept;
 - `facts`: containment/disjointness relations discovered for free.
 
 Strategies:
@@ -353,6 +353,12 @@ Strategies:
 | wordlist | sorted merge | sorted merge in memory | membership predicate |
 | cartesian | bloom + exact lookup | hash set | structural analysis + predicate |
 | inline | bloom + exact lookup | hash set | predicate |
+
+The structural analysis recognises base products that one cartesian coverage
+contains, or several together, such as the chunks of a split space. These are
+not enumerated. Coverages that are parts of one wordlist
+share its files and bloom filter, so a list can be subtracted in any number of
+chunks.
 
 Missing sorted indices on a base or during a read are errors, not skips; I/O
 failures propagate. `skipped.is_empty()` is the exactness signal. There is no

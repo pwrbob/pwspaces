@@ -234,6 +234,11 @@ impl WordList {
         self.meta.size == 0
     }
 
+    /// Whether the sorted index (needed for exact lookups) exists.
+    pub fn has_sorted_index(&self) -> bool {
+        self.meta.sorted.is_some()
+    }
+
     /// Base directory containing the wordlist and its indices.
     pub fn basedir(&self) -> &Path {
         &self.basedir

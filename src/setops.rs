@@ -13,13 +13,19 @@
 //! | **cartesian** | bloom prefilter + exact sorted lookup | hash-set membership | structural analysis + membership predicate |
 //! | **inline** | bloom prefilter + exact sorted lookup | hash-set membership | membership predicate |
 //!
-//! Cartesian bases additionally use structural subset/disjointness analysis to
-//! skip whole members without enumerating them.
+//! Cartesian bases additionally use structural analysis: base members that the
+//! cartesian coverages contain, alone or together, are skipped without
+//! enumerating them, and so are coverages that share nothing with the base.
+//!
+//! Coverages that are parts of the same wordlist, such as the chunks it was
+//! split into, share its open files and bloom filter.
 //!
 //! Coverages are applied exactly. The only coverage that can be skipped is a
 //! wordlist without a sorted index: it is recorded in
 //! [`DifferenceStats::skipped`], and the result is then an over-approximation
 //! (some candidates that the skipped coverage would have removed are emitted).
+//! If nothing is kept, the result is exact all the same and nothing is reported
+//! as skipped.
 //! I/O failures are returned as errors, never downgraded to skips.
 //!
 //! Containment and disjointness between the base and a coverage are discovered
@@ -27,10 +33,10 @@
 //! whether to persist them.
 
 use crate::bloom::Bloom;
-use crate::space::{CartesianSet, CharSet};
+use crate::space::{ProductMask, intersect, product_size};
 use crate::wordlist::SortedIndexReader;
-use crate::{CandidateSpace, ConcreteSpace, PasswordCandidate, WordListSpace};
-use anyhow::anyhow;
+use crate::{CandidateSpace, CartesianSpace, ConcreteSpace, PasswordCandidate, WordListSpace};
+use anyhow::{Context, anyhow};
 use rust_decimal::Decimal;
 use std::collections::HashSet;
 use std::iter::Peekable;
@@ -67,7 +73,8 @@ pub struct DifferenceStats {
     /// Candidates written to the sink.
     pub kept_count: Decimal,
     /// Indexes of coverages that could not be applied because they have no
-    /// sorted index. The result is then a superset of the true difference.
+    /// sorted index. The result is then a superset of the true difference. Empty
+    /// if nothing was kept, because skipping made no difference then.
     pub skipped: Vec<usize>,
     /// Containment/disjointness facts discovered as a byproduct.
     pub facts: Vec<Fact>,
@@ -82,27 +89,71 @@ pub fn difference(
     coverages: &[ConcreteSpace],
     sink: &mut dyn FnMut(&[u8]) -> anyhow::Result<()>,
 ) -> anyhow::Result<DifferenceStats> {
-    match base {
+    let mut stats = match base {
         ConcreteSpace::Wordlist(ws) => wordlist_difference(ws, coverages, sink),
         ConcreteSpace::Cartesian(_) | ConcreteSpace::InlineWordlist(_) => {
             enumerated_difference(base, coverages, sink)
         }
+    }?;
+    if stats.kept_count == Decimal::ZERO {
+        // Nothing is left that a skipped coverage could have removed.
+        stats.skipped.clear();
     }
+    Ok(stats)
 }
 
 /// A membership predicate over coverage spaces.
 type PredFn<'a> = Box<dyn Fn(&[u8]) -> bool + 'a>;
 
-/// A coverage that provides a sorted stream of distinct words to merge against.
+/// Words in ascending order with their index in the source.
+type SortedWords<'a> =
+    Peekable<Box<dyn Iterator<Item = anyhow::Result<(PasswordCandidate, u32)>> + 'a>>;
+
+/// A sorted stream of distinct words to merge against, with the coverages that
+/// consist of these words.
+struct MergeSource<'a> {
+    /// content hash of the wordlist, `None` for an inline list
+    list_hash: Option<&'a str>,
+    words: SortedWords<'a>,
+    covs: Vec<MergeCov<'a>>,
+}
+
+/// A coverage holding some or all words of a [`MergeSource`].
 struct MergeCov<'a> {
     idx: usize,
-    words: Peekable<Box<dyn Iterator<Item = anyhow::Result<PasswordCandidate>> + 'a>>,
-    /// distinct coverage words consumed
-    distinct: u64,
-    /// distinct coverage words that appeared in the base
-    matched_in_base: u64,
-    /// distinct base words matched by this coverage
+    /// the part of the wordlist, `None` for all words of an inline list
+    part: Option<&'a WordListSpace>,
+    /// number of words in the coverage
+    len: u64,
+    /// number of base words matched by this coverage
     base_hits: u64,
+}
+
+impl MergeSource<'_> {
+    /// Advance to `word` and count it for the coverages that contain it.
+    /// Returns whether there is any. Must be called with ascending words.
+    fn matches(&mut self, word: &[u8]) -> anyhow::Result<bool> {
+        while let Some(item) = self
+            .words
+            .next_if(|item| !matches!(item, Ok((w, _)) if w.as_slice() >= word))
+        {
+            item.with_context(|| format!("reading coverage {}", self.covs[0].idx))?;
+        }
+        let Some(Ok((_, index))) = self
+            .words
+            .next_if(|item| matches!(item, Ok((w, _)) if w.as_slice() == word))
+        else {
+            return Ok(false);
+        };
+        let mut covered = false;
+        for cov in &mut self.covs {
+            if cov.part.is_none_or(|ws| ws.indices_contain(index)) {
+                covered = true;
+                cov.base_hits += 1;
+            }
+        }
+        Ok(covered)
+    }
 }
 
 /// A coverage tested per base word.
@@ -133,52 +184,6 @@ impl WordBitmap {
     }
 }
 
-/// Classify a coverage for the sorted-merge strategy.
-enum SortedCov<'a> {
-    Merge(Peekable<Box<dyn Iterator<Item = anyhow::Result<PasswordCandidate>> + 'a>>),
-    Predicate(PredFn<'a>),
-    /// The coverage cannot be applied exactly and must be skipped.
-    Unsupported,
-}
-
-fn classify_sorted_cov<'a>(cov: &'a ConcreteSpace) -> anyhow::Result<SortedCov<'a>> {
-    Ok(match cov {
-        ConcreteSpace::Wordlist(ws) => {
-            let Some(sorted) = ws.wordlist().stream_sorted()? else {
-                // No sorted index: cannot merge exactly.
-                return Ok(SortedCov::Unsupported);
-            };
-            // Restrict to the coverage's own index ranges; words are unique.
-            let words = sorted.filter_map(move |r| match r {
-                Ok((word, idx)) => {
-                    if ws.indices_contain(idx) {
-                        Some(Ok(word))
-                    } else {
-                        None
-                    }
-                }
-                Err(e) => Some(Err(e)),
-            });
-            let words: Box<dyn Iterator<Item = anyhow::Result<PasswordCandidate>> + 'a> =
-                Box::new(words);
-            SortedCov::Merge(words.peekable())
-        }
-        ConcreteSpace::InlineWordlist(iws) => {
-            let mut words: Vec<PasswordCandidate> = iws.iter().collect();
-            words.sort();
-            let words: Box<dyn Iterator<Item = anyhow::Result<PasswordCandidate>> + 'a> = Box::new(
-                words
-                    .into_iter()
-                    .map(Ok::<PasswordCandidate, anyhow::Error>),
-            );
-            SortedCov::Merge(words.peekable())
-        }
-        ConcreteSpace::Cartesian(cs) => {
-            SortedCov::Predicate(Box::new(move |word: &[u8]| cs.contains_candidate(word)))
-        }
-    })
-}
-
 fn wordlist_difference(
     base: &WordListSpace,
     coverages: &[ConcreteSpace],
@@ -197,23 +202,57 @@ fn wordlist_difference(
         ));
     };
 
-    let mut merge_covs: Vec<MergeCov> = Vec::new();
+    let mut sources: Vec<MergeSource> = Vec::new();
     let mut pred_covs: Vec<PredCov> = Vec::new();
     for (idx, cov) in coverages.iter().enumerate() {
-        match classify_sorted_cov(cov)? {
-            SortedCov::Merge(words) => merge_covs.push(MergeCov {
+        match cov {
+            ConcreteSpace::Wordlist(ws) => {
+                let wordlist = ws.wordlist();
+                let merge_cov = MergeCov {
+                    idx,
+                    part: Some(ws),
+                    len: ws.indices().len(),
+                    base_hits: 0,
+                };
+                let list_hash = Some(wordlist.list_hash());
+                if !wordlist.has_sorted_index() {
+                    // Cannot be merged exactly.
+                    stats.skipped.push(idx);
+                } else if let Some(source) = sources.iter_mut().find(|s| s.list_hash == list_hash) {
+                    source.covs.push(merge_cov);
+                } else {
+                    let words = wordlist
+                        .stream_sorted()
+                        .with_context(|| format!("opening coverage {idx}"))?
+                        .into_iter()
+                        .flatten();
+                    sources.push(MergeSource {
+                        list_hash,
+                        words: (Box::new(words) as Box<dyn Iterator<Item = _>>).peekable(),
+                        covs: vec![merge_cov],
+                    });
+                }
+            }
+            ConcreteSpace::InlineWordlist(iws) => {
+                let mut words: Vec<PasswordCandidate> = iws.iter().collect();
+                words.sort();
+                let words = words.into_iter().map(|word| Ok((word, 0u32)));
+                sources.push(MergeSource {
+                    list_hash: None,
+                    words: (Box::new(words) as Box<dyn Iterator<Item = _>>).peekable(),
+                    covs: vec![MergeCov {
+                        idx,
+                        part: None,
+                        len: iws.word_count() as u64,
+                        base_hits: 0,
+                    }],
+                });
+            }
+            ConcreteSpace::Cartesian(cs) => pred_covs.push(PredCov {
                 idx,
-                words,
-                distinct: 0,
-                matched_in_base: 0,
+                predicate: Box::new(move |word: &[u8]| cs.contains_candidate(word)),
                 base_hits: 0,
             }),
-            SortedCov::Predicate(predicate) => pred_covs.push(PredCov {
-                idx,
-                predicate,
-                base_hits: 0,
-            }),
-            SortedCov::Unsupported => stats.skipped.push(idx),
         }
     }
 
@@ -229,29 +268,8 @@ fn wordlist_difference(
         base_distinct += 1;
         let mut covered = false;
 
-        for cov in merge_covs.iter_mut() {
-            loop {
-                match cov.words.peek() {
-                    Some(Ok(cw)) if cw.as_slice() < word.as_slice() => {
-                        cov.words.next();
-                        cov.distinct += 1;
-                    }
-                    Some(Err(_)) => {
-                        let err = cov.words.next().unwrap().unwrap_err();
-                        return Err(err);
-                    }
-                    _ => break,
-                }
-            }
-            if let Some(Ok(cw)) = cov.words.peek()
-                && cw.as_slice() == word.as_slice()
-            {
-                covered = true;
-                cov.base_hits += 1;
-                cov.matched_in_base += 1;
-                cov.words.next();
-                cov.distinct += 1;
-            }
+        for source in &mut sources {
+            covered |= source.matches(&word)?;
         }
 
         for pc in pred_covs.iter_mut() {
@@ -266,16 +284,8 @@ fn wordlist_difference(
         }
     }
 
-    // Drain coverage streams so their distinct counts are complete.
-    for cov in merge_covs.iter_mut() {
-        for item in cov.words.by_ref() {
-            item?;
-            cov.distinct += 1;
-        }
-    }
-
-    for cov in &merge_covs {
-        if cov.distinct > 0 && cov.matched_in_base == cov.distinct {
+    for cov in sources.iter().flat_map(|source| &source.covs) {
+        if cov.len > 0 && cov.base_hits == cov.len {
             stats.facts.push(Fact {
                 left: FactSide::Base,
                 right: FactSide::Coverage(cov.idx),
@@ -289,7 +299,7 @@ fn wordlist_difference(
                 relation: FactRelation::Contains,
             });
         }
-        if base_distinct > 0 && cov.distinct > 0 && cov.base_hits == 0 {
+        if base_distinct > 0 && cov.len > 0 && cov.base_hits == 0 {
             stats.facts.push(Fact {
                 left: FactSide::Base,
                 right: FactSide::Coverage(cov.idx),
@@ -316,62 +326,185 @@ fn wordlist_difference(
 
     // Emit kept words in original file order, restricted to the base ranges.
     let mut kept_count: u64 = 0;
-    for (start, end) in base.index_ranges() {
-        let mut stream = base
-            .wordlist()
-            .stream_candidates(start as usize..end as usize + 1)?;
-        for (idx, word) in (start..).zip(stream.by_ref()) {
-            if kept.get(idx) {
-                sink(&word)?;
-                kept_count += 1;
-            }
+    let mut stream = base.stream()?;
+    let indices = base.index_ranges();
+    let indices = indices.into_iter().flat_map(|(start, end)| start..=end);
+    for (idx, word) in indices.zip(stream.by_ref()) {
+        if kept.get(idx) {
+            sink(&word)?;
+            kept_count += 1;
         }
-        stream.finish()?;
     }
+    stream.finish()?;
     stats.kept_count = Decimal::from(kept_count);
     Ok(stats)
 }
 
-/// A wordlist coverage checked against its sorted index, with a bloom
-/// prefilter so most negatives never reach the exact lookup.
+/// A wordlist checked for candidates through its sorted index, with a bloom
+/// prefilter so most negatives never reach the exact lookup, and the coverages
+/// that are parts of it.
+struct Oracle<'a> {
+    list_hash: &'a str,
+    bloom: Bloom,
+    reader: SortedIndexReader,
+    covs: Vec<OracleCov<'a>>,
+}
+
 struct OracleCov<'a> {
     idx: usize,
     ws: &'a WordListSpace,
-    bloom: Bloom,
-    reader: SortedIndexReader,
     hits: u64,
 }
 
-impl OracleCov<'_> {
+impl Oracle<'_> {
+    /// Count `word` for the coverages that contain it. Returns whether there is
+    /// any.
     fn matches(&mut self, word: &[u8]) -> anyhow::Result<bool> {
         if !self.bloom.contains(word) {
             return Ok(false);
         }
-        match self.reader.find(word)? {
-            Some(idx) => Ok(self.ws.indices_contain(idx)),
-            None => Ok(false),
+        let found = self.reader.find(word);
+        let found = found.with_context(|| format!("reading coverage {}", self.covs[0].idx))?;
+        let Some(index) = found else {
+            return Ok(false);
+        };
+        let mut covered = false;
+        for cov in &mut self.covs {
+            if cov.ws.indices_contain(index) {
+                covered = true;
+                cov.hits += 1;
+            }
         }
+        Ok(covered)
     }
 }
 
-fn charset_subset(a: &CharSet, b: &CharSet) -> bool {
-    a.get_alph_bytes().iter().all(|c| b.contains(c))
+/// Limit on the pieces [`is_covered`] keeps, which bounds its time and memory.
+const MAX_PIECES: usize = 10_000;
+
+/// Append the parts of `piece` outside `cut` to `out`, as disjoint products.
+fn subtract(mut piece: ProductMask, cut: &ProductMask, out: &mut Vec<ProductMask>) {
+    let Some(common) = intersect(&piece, cut) else {
+        out.push(piece);
+        return;
+    };
+    for (k, inside) in common.iter().enumerate() {
+        // Outside in dimension k, inside in all dimensions before it.
+        let outside = std::array::from_fn(|i| piece[k][i] & !inside[i]);
+        if outside != [0; 4] {
+            let mut rest = piece.clone();
+            rest[k] = outside;
+            out.push(rest);
+        }
+        piece[k] = *inside;
+    }
 }
 
-fn set_subset(a: &CartesianSet, b: &CartesianSet) -> bool {
-    a.len() == b.len()
-        && a.charsets()
-            .iter()
-            .zip(b.charsets())
-            .all(|(x, y)| charset_subset(x, y))
+/// Whether the cartesian coverages contain the base member `member`, alone or
+/// together. `coverages` holds the members of each coverage.
+///
+/// `true` is always right. `false` can also mean that what the coverages leave
+/// over falls into too many pieces to decide; the candidates are then
+/// enumerated, which gives the same result.
+fn is_covered(member: &ProductMask, coverages: &[Vec<ProductMask>]) -> bool {
+    let size = product_size(member);
+    let mut parts: Vec<(Decimal, ProductMask)> = Vec::new();
+    let mut total = Decimal::ZERO;
+    for sets in coverages {
+        // Members of one coverage are disjoint, so their parts add up.
+        let mut in_coverage = Decimal::ZERO;
+        for part in sets.iter().filter_map(|set| intersect(member, set)) {
+            let part_size = product_size(&part);
+            in_coverage += part_size;
+            parts.push((part_size, part));
+        }
+        if in_coverage == size {
+            return true;
+        }
+        total = total.saturating_add(in_coverage);
+    }
+    if total < size {
+        return false;
+    }
+    // Different coverages can overlap, so take their parts away one by one.
+    // Starting with the large ones keeps the number of pieces low.
+    parts.sort_by_key(|(part_size, _)| std::cmp::Reverse(*part_size));
+    let mut left = vec![member.clone()];
+    for (_, part) in &parts {
+        let mut next = Vec::with_capacity(left.len());
+        for piece in left {
+            subtract(piece, part, &mut next);
+        }
+        left = next;
+        if left.is_empty() {
+            return true;
+        }
+        if left.len() > MAX_PIECES {
+            return false;
+        }
+    }
+    false
 }
 
-fn set_disjoint(a: &CartesianSet, b: &CartesianSet) -> bool {
-    a.len() != b.len()
-        || a.charsets()
-            .iter()
-            .zip(b.charsets())
-            .any(|(x, y)| x.get_alph_bytes().iter().all(|c| !y.contains(c)))
+/// What the cartesian coverages of a cartesian base reveal without enumerating
+/// it.
+struct Structure {
+    /// per base member, whether the coverages contain it
+    covered: Vec<bool>,
+    /// per coverage, whether it is known to share nothing with the base
+    disjoint: Vec<bool>,
+    facts: Vec<Fact>,
+}
+
+impl Structure {
+    fn analyse(base: &CartesianSpace, coverages: &[ConcreteSpace]) -> Structure {
+        let base_len = base.len();
+        let members: Vec<ProductMask> = base.sets().iter().map(|set| set.masks()).collect();
+        let mut structure = Structure {
+            covered: vec![false; members.len()],
+            disjoint: vec![false; coverages.len()],
+            facts: Vec::new(),
+        };
+        if members.is_empty() {
+            return structure;
+        }
+        let mut relevant: Vec<Vec<ProductMask>> = Vec::new();
+        for (i, cov) in coverages.iter().enumerate() {
+            let ConcreteSpace::Cartesian(cov) = cov else {
+                continue;
+            };
+            let sets: Vec<ProductMask> = cov.sets().iter().map(|set| set.masks()).collect();
+            // Members are disjoint on both sides, so this is exact.
+            let common: Decimal = members
+                .iter()
+                .flat_map(|a| sets.iter().filter_map(|b| intersect(a, b)))
+                .map(|part| product_size(&part))
+                .sum();
+            if common == base_len {
+                structure.covered.fill(true);
+                structure.facts.push(Fact {
+                    left: FactSide::Coverage(i),
+                    right: FactSide::Base,
+                    relation: FactRelation::Contains,
+                });
+                return structure;
+            }
+            if common == Decimal::ZERO {
+                structure.disjoint[i] = true;
+                structure.facts.push(Fact {
+                    left: FactSide::Base,
+                    right: FactSide::Coverage(i),
+                    relation: FactRelation::Disjoint,
+                });
+            } else {
+                relevant.push(sets);
+            }
+        }
+        for (member, covered) in members.iter().zip(&mut structure.covered) {
+            *covered = is_covered(member, &relevant);
+        }
+        structure
+    }
 }
 
 /// Test one enumerated base candidate against the coverage predicates and
@@ -379,7 +512,7 @@ fn set_disjoint(a: &CartesianSet, b: &CartesianSet) -> bool {
 fn process_candidate(
     word: &[u8],
     pred_covs: &mut [(usize, PredFn<'_>, u64)],
-    oracle_covs: &mut [OracleCov<'_>],
+    oracles: &mut [Oracle<'_>],
     sink: &mut dyn FnMut(&[u8]) -> anyhow::Result<()>,
     kept_count: &mut u64,
 ) -> anyhow::Result<()> {
@@ -390,11 +523,8 @@ fn process_candidate(
             *hits += 1;
         }
     }
-    for cov in oracle_covs.iter_mut() {
-        if cov.matches(word)? {
-            covered = true;
-            cov.hits += 1;
-        }
+    for oracle in oracles.iter_mut() {
+        covered |= oracle.matches(word)?;
     }
     if !covered {
         sink(word)?;
@@ -415,69 +545,30 @@ fn enumerated_difference(
         facts: Vec::new(),
     };
 
-    // Structural analysis against cartesian bases lets us skip whole members
-    // without enumerating them.
-    let base_sets: Vec<&CartesianSet> = match base {
-        ConcreteSpace::Cartesian(cs) => cs.sets().iter().collect(),
-        _ => Vec::new(),
+    // This comes before any wordlist is opened: if the cartesian coverages
+    // contain the whole base, the others do not matter.
+    let structure = match base {
+        ConcreteSpace::Cartesian(cs) => Structure::analyse(cs, coverages),
+        _ => Structure {
+            covered: Vec::new(),
+            disjoint: vec![false; coverages.len()],
+            facts: Vec::new(),
+        },
     };
-    let mut set_skipped = vec![false; base_sets.len()];
-    let mut fully_enumerated = true;
+    stats.facts = structure.facts;
+    let set_skipped = structure.covered;
+    if !set_skipped.is_empty() && set_skipped.iter().all(|s| *s) {
+        return Ok(stats);
+    }
+    let fully_enumerated = !set_skipped.iter().any(|s| *s);
 
     let mut pred_covs: Vec<(usize, PredFn<'_>, u64)> = Vec::new();
-    let mut oracle_covs: Vec<OracleCov> = Vec::new();
+    let mut oracles: Vec<Oracle> = Vec::new();
 
     for (i, cov) in coverages.iter().enumerate() {
-        if let ConcreteSpace::Cartesian(cs_cov) = cov {
-            let cov_sets = cs_cov.sets();
-            if !base_sets.is_empty() {
-                // One coverage structurally containing the whole base ends the
-                // difference immediately.
-                if base_sets
-                    .iter()
-                    .all(|b| cov_sets.iter().any(|c| set_subset(b, c)))
-                {
-                    // Nothing is kept, so the result is exact whatever
-                    // earlier coverages could not be applied.
-                    stats.kept_count = Decimal::ZERO;
-                    stats.skipped.clear();
-                    stats.facts.push(Fact {
-                        left: FactSide::Coverage(i),
-                        right: FactSide::Base,
-                        relation: FactRelation::Contains,
-                    });
-                    return Ok(stats);
-                }
-                for (j, skipped) in set_skipped.iter_mut().enumerate() {
-                    if cov_sets.iter().any(|c| set_subset(base_sets[j], c)) {
-                        *skipped = true;
-                    }
-                }
-                if set_skipped.iter().all(|s| *s) {
-                    stats.kept_count = Decimal::ZERO;
-                    stats.skipped.clear();
-                    return Ok(stats);
-                }
-                if set_skipped.iter().any(|s| *s) {
-                    fully_enumerated = false;
-                }
-                // A coverage sharing no candidate with the base excludes
-                // nothing; record the fact and drop it.
-                if base_sets
-                    .iter()
-                    .all(|b| cov_sets.iter().all(|c| set_disjoint(b, c)))
-                {
-                    stats.facts.push(Fact {
-                        left: FactSide::Base,
-                        right: FactSide::Coverage(i),
-                        relation: FactRelation::Disjoint,
-                    });
-                    continue;
-                }
-            }
-        }
-
         match cov {
+            // Removes nothing, and the fact is already recorded.
+            ConcreteSpace::Cartesian(_) if structure.disjoint[i] => {}
             ConcreteSpace::Cartesian(cs) => {
                 pred_covs.push((
                     i,
@@ -490,16 +581,27 @@ fn enumerated_difference(
                 pred_covs.push((i, Box::new(move |word: &[u8]| words.contains(word)), 0));
             }
             ConcreteSpace::Wordlist(ws) => {
-                if let Some(reader) = ws.wordlist().sorted_reader()? {
-                    oracle_covs.push(OracleCov {
-                        idx: i,
-                        ws,
-                        bloom: ws.wordlist().bloom()?,
-                        reader,
-                        hits: 0,
-                    });
-                } else {
+                let wordlist = ws.wordlist();
+                let list_hash = wordlist.list_hash();
+                let cov = OracleCov {
+                    idx: i,
+                    ws,
+                    hits: 0,
+                };
+                if !wordlist.has_sorted_index() {
                     stats.skipped.push(i);
+                } else if let Some(oracle) = oracles.iter_mut().find(|o| o.list_hash == list_hash) {
+                    oracle.covs.push(cov);
+                } else {
+                    let context = || format!("opening coverage {i}");
+                    if let Some(reader) = wordlist.sorted_reader().with_context(context)? {
+                        oracles.push(Oracle {
+                            list_hash,
+                            bloom: wordlist.bloom().with_context(context)?,
+                            reader,
+                            covs: vec![cov],
+                        });
+                    }
                 }
             }
         }
@@ -518,7 +620,7 @@ fn enumerated_difference(
                     process_candidate(
                         &candidate,
                         &mut pred_covs,
-                        &mut oracle_covs,
+                        &mut oracles,
                         sink,
                         &mut kept_count,
                     )?;
@@ -531,7 +633,7 @@ fn enumerated_difference(
                 process_candidate(
                     &candidate,
                     &mut pred_covs,
-                    &mut oracle_covs,
+                    &mut oracles,
                     sink,
                     &mut kept_count,
                 )?;
@@ -558,7 +660,7 @@ fn enumerated_difference(
                 });
             }
         }
-        for cov in &oracle_covs {
+        for cov in oracles.iter().flat_map(|oracle| &oracle.covs) {
             if cov.hits == visited {
                 stats.facts.push(Fact {
                     left: FactSide::Coverage(cov.idx),
@@ -581,7 +683,8 @@ fn enumerated_difference(
 #[cfg(test)]
 mod test {
     use super::*;
-    use crate::{CartesianSpace, CharSet, InlineWordListSpace};
+    use crate::space::CartesianSet;
+    use crate::{CharSet, InlineWordListSpace};
     use anyhow::anyhow;
     use sha2::{Digest, Sha256};
     use tempfile::TempDir;
@@ -1124,5 +1227,245 @@ d",
         assert!(run(&inline(&[b"c"]), std::slice::from_ref(&list)).is_err());
         let (_dir2, wl2) = import(b"c\nx");
         assert!(run(&ConcreteSpace::Wordlist(full(&wl2)), &[list]).is_err());
+    }
+
+    fn contains(left: FactSide, right: FactSide) -> Fact {
+        Fact {
+            left,
+            right,
+            relation: FactRelation::Contains,
+        }
+    }
+
+    fn disjoint(cov: usize) -> Fact {
+        Fact {
+            left: FactSide::Base,
+            right: FactSide::Coverage(cov),
+            relation: FactRelation::Disjoint,
+        }
+    }
+
+    fn split(base: &ConcreteSpace, size: u64) -> Vec<ConcreteSpace> {
+        let mut rest = base.clone();
+        let mut chunks = Vec::new();
+        while !rest.is_empty() {
+            chunks.push(rest.split_off(Decimal::from(size)).to_concrete());
+        }
+        chunks
+    }
+
+    #[test]
+    fn test_cartesian_base_minus_its_chunks_is_not_enumerated() {
+        // 95^8 candidates: this only ends if it is decided structurally
+        let base = cartesian(&vec![CharSet::AllPrintable; 8]);
+        let mut chunks = split(&base, 400_000_000_000_000);
+        assert!(chunks.len() > 10);
+        let (out, stats) = run(&base, &chunks).unwrap();
+        assert!(out.is_empty());
+        assert_eq!(stats.base_count, base.len());
+        assert_eq!(stats.kept_count, Decimal::ZERO);
+
+        // the same in any order, and with overlapping coverages among them
+        chunks.reverse();
+        chunks.insert(0, chunks[3].clone());
+        let mut partial = vec![CharSet::AllPrintable; 8];
+        partial[7] = CharSet::Digits;
+        chunks.insert(0, cartesian(&partial));
+        chunks.push(cartesian(&[CharSet::Digits]));
+        let (_, stats) = run(&base, &chunks).unwrap();
+        assert_eq!(stats.kept_count, Decimal::ZERO);
+        assert_eq!(stats.facts, vec![disjoint(chunks.len() - 1)]);
+
+        // one coverage that holds the base in several members
+        let sets: Vec<CartesianSet> = split(&base, 400_000_000_000_000)
+            .into_iter()
+            .flat_map(|c| match c {
+                ConcreteSpace::Cartesian(cs) => cs.into_sets(),
+                _ => unreachable!(),
+            })
+            .collect();
+        let union = ConcreteSpace::Cartesian(CartesianSpace::from_sets(&sets).unwrap());
+        let (_, stats) = run(&base, &[union]).unwrap();
+        assert_eq!(stats.kept_count, Decimal::ZERO);
+        assert_eq!(
+            stats.facts,
+            vec![contains(FactSide::Coverage(0), FactSide::Base)]
+        );
+    }
+
+    #[test]
+    fn test_cartesian_difference_matches_brute_force() {
+        // Every pair of coverages from a pool that contains, splits, overlaps
+        // and misses the base, checked against plain membership tests.
+        let cs = CharSet::custom_str;
+        let union = |sets: &[[&str; 2]]| {
+            let sets: Vec<_> = sets
+                .iter()
+                .map(|[a, b]| CartesianSet::from(&[cs(a), cs(b)]))
+                .collect();
+            ConcreteSpace::Cartesian(CartesianSpace::from_sets(&sets).unwrap())
+        };
+        let bases = [
+            union(&[["abc", "xyz"]]),
+            union(&[["ab", "xy"], ["cd", "xyz"]]),
+        ];
+        let pool = [
+            union(&[["a", "xyz"]]),
+            union(&[["bc", "xyz"]]),
+            union(&[["ab", "xyz"], ["cd", "xy"]]),
+            union(&[["abcd", "z"]]),
+            union(&[["abc", "xy"]]),
+            union(&[["abcd", "wxyz"]]),
+            union(&[["q", "xyz"]]),
+            union(&[]),
+            cartesian(&[cs("abc")]),
+            inline(&[b"ax", b"cz", b"zz"]),
+        ];
+        for base in &bases {
+            for a in &pool {
+                for b in &pool {
+                    let covs = [a.clone(), b.clone()];
+                    let expected: Vec<_> = base
+                        .iter()
+                        .filter(|w| !covs.iter().any(|c| c.contains(w)))
+                        .collect();
+                    let (out, stats) = run(base, &covs).unwrap();
+                    assert_eq!(out, expected, "{base:?} minus {covs:?}");
+                    assert_eq!(stats.kept_count, Decimal::from(expected.len()));
+                    for fact in &stats.facts {
+                        let FactSide::Coverage(i) = (match fact.left {
+                            FactSide::Base => fact.right,
+                            side => side,
+                        }) else {
+                            unreachable!()
+                        };
+                        let hits = base.iter().filter(|w| covs[i].contains(w)).count();
+                        match fact.relation {
+                            FactRelation::Disjoint => assert_eq!(hits, 0),
+                            FactRelation::Contains => {
+                                assert_eq!(Decimal::from(hits), base.len())
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_many_chunks_of_one_wordlist() {
+        // More chunks than a process may usually have open files.
+        let words: String = (0..1300).map(|i| format!("w{i}\n")).collect();
+        let (_dir, wl) = import(words.as_bytes());
+        let whole = ConcreteSpace::Wordlist(full(&wl));
+        let mut chunks = split(&whole, 2);
+        assert_eq!(chunks.len(), 650);
+        let removed = chunks.remove(100);
+
+        // enumerated base
+        let base = inline(&[b"w0", b"w200", b"w201", b"w1299", b"x"]);
+        let (out, stats) = run(&base, &chunks).unwrap();
+        assert_eq!(out, vec![b"w200".to_vec(), b"w201".to_vec(), b"x".to_vec()]);
+        assert_eq!(stats.facts.len(), chunks.len() - 2, "all but two disjoint");
+
+        // merged base
+        let (out, stats) = run(&whole, &chunks).unwrap();
+        assert_eq!(out, removed.iter().collect::<Vec<_>>());
+        let expected: Vec<_> = (0..chunks.len())
+            .map(|i| contains(FactSide::Base, FactSide::Coverage(i)))
+            .collect();
+        assert_eq!(stats.facts, expected);
+    }
+
+    #[test]
+    fn test_result_without_kept_candidates_is_exact() {
+        // Regression: the skipped coverage was still reported when the others
+        // removed everything by enumeration or merging.
+        let (_dir, unsorted) = handmade(b"a\n");
+        let (_dir2, sorted) = import(b"a");
+        let covs = [ConcreteSpace::Wordlist(full(&unsorted)), inline(&[b"a"])];
+        for base in [inline(&[b"a"]), ConcreteSpace::Wordlist(full(&sorted))] {
+            let (out, stats) = run(&base, &covs).unwrap();
+            assert!(out.is_empty());
+            assert!(stats.skipped.is_empty());
+            let (_, stats) = run(&base, &covs[..1]).unwrap();
+            assert_eq!(stats.skipped, vec![0]);
+        }
+    }
+
+    #[test]
+    fn test_cartesian_cover_needs_no_wordlist_files() {
+        let (dir, wl) = import(b"a\nb");
+        std::fs::remove_file(dir.path().join("sorted.txt")).unwrap();
+        let list = ConcreteSpace::Wordlist(full(&wl));
+        let cover = cartesian(&[CharSet::AllPrintable]);
+        let base = cartesian(&[CharSet::Lower]);
+        for covs in [[list.clone(), cover.clone()], [cover.clone(), list.clone()]] {
+            let (_, stats) = run(&base, &covs).unwrap();
+            assert_eq!(stats.kept_count, Decimal::ZERO);
+        }
+        // otherwise the error says which coverage and which file
+        let err = run(&base, &[cartesian(&[CharSet::Digits]), list]).unwrap_err();
+        let err = format!("{err:#}");
+        assert!(err.contains("coverage 1"), "{err}");
+        assert!(err.contains("sorted.txt"), "{err}");
+    }
+
+    #[test]
+    fn test_enumerated_wordlist_coverage_is_limited_to_its_ranges() {
+        let (_dir, wl) = import(b"a\nb\nc\nd");
+        let cov = ConcreteSpace::Wordlist(subset(&wl, &[(2, 3)]));
+        let base = inline(&[b"a", b"b", b"c", b"d", b"e"]);
+        let (out, _) = run(&base, &[cov]).unwrap();
+        assert_eq!(out, vec![b"a".to_vec(), b"b".to_vec(), b"e".to_vec()]);
+    }
+
+    #[test]
+    fn test_products_of_other_lengths_do_not_cover() {
+        let base = cartesian(&[CharSet::Digits, CharSet::Digits]);
+        for other in [
+            cartesian(&[CharSet::Digits]),
+            cartesian(&vec![CharSet::Digits; 3]),
+        ] {
+            let (out, stats) = run(&base, &[other]).unwrap();
+            assert_eq!(out.len(), 100);
+            assert_eq!(stats.facts, vec![disjoint(0)]);
+        }
+    }
+
+    #[test]
+    fn test_facts_for_every_kind_of_coverage() {
+        let (_dir, list) = import(b"a\nb");
+        let (_dir2, more) = import(b"a\nb\nc");
+        let (_dir3, other) = import(b"x\ny");
+        let wordlist = |wl| ConcreteSpace::Wordlist(full(wl));
+        let covers = [
+            wordlist(&more),
+            inline(&[b"a", b"b", b"c"]),
+            cartesian(&[CharSet::Lower]),
+        ];
+        let misses = [
+            wordlist(&other),
+            inline(&[b"x"]),
+            cartesian(&[CharSet::Digits]),
+        ];
+        for base in [
+            wordlist(&list),
+            inline(&[b"a", b"b"]),
+            cartesian(&[CharSet::custom_str("ab")]),
+        ] {
+            for cov in &covers {
+                let (_, stats) = run(&base, std::slice::from_ref(cov)).unwrap();
+                assert_eq!(
+                    stats.facts,
+                    vec![contains(FactSide::Coverage(0), FactSide::Base)],
+                    "{base:?} minus {cov:?}"
+                );
+            }
+            for cov in &misses {
+                let (_, stats) = run(&base, std::slice::from_ref(cov)).unwrap();
+                assert_eq!(stats.facts, vec![disjoint(0)], "{base:?} minus {cov:?}");
+            }
+        }
     }
 }

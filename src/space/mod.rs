@@ -12,6 +12,7 @@ mod inline_wordlist;
 mod wordlist;
 
 pub use cartesian::{CartesianSet, CartesianSpace};
+pub(crate) use cartesian::{ProductMask, intersect, product_size};
 pub use charset::CharSet;
 pub use index_set::IndexSet;
 pub use inline_wordlist::InlineWordListSpace;
