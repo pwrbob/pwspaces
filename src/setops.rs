@@ -1112,4 +1112,17 @@ d",
         assert_eq!(stats.base_count, Decimal::ZERO);
         assert!(stats.facts.is_empty());
     }
+
+    #[test]
+    fn test_short_sorted_list_is_error() {
+        // Regression: the words after the cut were dropped from the result as
+        // a base, and kept in it as a coverage.
+        let (dir, wl) = import(b"a\nb\nc\nd");
+        std::fs::write(dir.path().join("sorted.txt"), b"a\nb\n").unwrap();
+        let list = ConcreteSpace::Wordlist(full(&wl));
+        assert!(run(&list, &[]).is_err());
+        assert!(run(&inline(&[b"c"]), std::slice::from_ref(&list)).is_err());
+        let (_dir2, wl2) = import(b"c\nx");
+        assert!(run(&ConcreteSpace::Wordlist(full(&wl2)), &[list]).is_err());
+    }
 }

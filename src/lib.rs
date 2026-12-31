@@ -39,8 +39,7 @@ pub trait CandidateSpace: Send + Sync {
     ///
     /// Iteration has no error channel: for spaces backed by files, an I/O
     /// failure ends the iteration early. Use [`CandidateSpace::get_range`],
-    /// or the backing type's own streaming API, when completeness must be
-    /// checked.
+    /// or [`WordListSpace::stream`], when completeness must be checked.
     fn iter(&self) -> Box<dyn Iterator<Item = PasswordCandidate> + '_>;
     /// Get a range of elements in the space.
     ///
@@ -70,6 +69,10 @@ pub trait CandidateSpace: Send + Sync {
     ///   more than `size`.
     fn split_off(&mut self, size: Decimal) -> Box<dyn CandidateSpace>;
     /// check if the space contains the given password candidate
+    ///
+    /// There is no error channel: for spaces backed by files, `false` can also
+    /// mean that the files could not be read. Use
+    /// [`WordListSpace::try_contains`] when that matters.
     fn contains(&self, candidate: &PasswordCandidate) -> bool;
     /// Convert this space back into a serializable [`ConcreteSpace`].
     fn to_concrete(&self) -> ConcreteSpace;

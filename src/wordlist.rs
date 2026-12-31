@@ -28,7 +28,7 @@ use anyhow::{Context, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fs::{File, metadata},
     io::{BufRead, BufReader, BufWriter, Read, Seek, SeekFrom, Write},
     ops::Range,
@@ -81,6 +81,10 @@ struct WordListMeta {
     word_index_files: HashMap<usize, PathBuf>,
     /// sorted index files, if the sorted list could be built
     sorted: Option<SortedIndexMeta>,
+    /// SHA-256 of every index file, hex. Empty for wordlists imported before
+    /// this was recorded.
+    #[serde(default)]
+    index_hashes: BTreeMap<PathBuf, String>,
 }
 
 /// The result of building the sorted index, including de-duplication details.
@@ -124,20 +128,51 @@ impl WordList {
     /// Load an existing wordlist that was previously imported.
     ///
     /// Fails if the metadata is missing or invalid, or if any recorded file has
-    /// a different length than at import time.
+    /// a different length than at import time. The contents are not read; see
+    /// [`WordList::verify_hash`].
+    ///
+    /// A relative `basedir` is resolved against the current directory now, so
+    /// changing the directory later does not affect the wordlist.
+    ///
+    /// The files are opened again for every operation. If another list has been
+    /// imported into the directory since, operations return an error instead of
+    /// working on the new words; load the wordlist again to use it.
     pub fn load(basedir: PathBuf) -> anyhow::Result<WordList> {
-        let meta_path = basedir.join("meta.json");
-        let f = BufReader::new(File::open(&meta_path)?);
-        let meta: WordListMeta = serde_json::from_reader(f)?;
+        let basedir = std::path::absolute(&basedir)
+            .with_context(|| format!("resolving wordlist directory {basedir:?}"))?;
+        let meta = read_meta(&basedir)?;
         let wordlist = WordList { basedir, meta };
-        wordlist.validate()?;
-        // Hide the bloom build latency behind the load: if no filter exists yet,
-        // build it in the background. Errors are ignored (it is only a cache;
-        // `bloom()` rebuilds synchronously when needed).
-        if !wordlist.basedir.join(BLOOM_FILE).exists() {
-            wordlist.spawn_bloom_build();
-        }
+        wordlist
+            .validate()
+            .with_context(|| format!("loading wordlist {}", wordlist.basedir.display()))?;
         Ok(wordlist)
+    }
+
+    /// Check that `meta.json` still describes the list this handle was loaded
+    /// from.
+    ///
+    /// Import removes `meta.json` before it replaces any other file and writes
+    /// the new one last. So if this succeeds *after* files were opened, those
+    /// files belong to this list, and they keep their content while open.
+    fn check_unchanged(&self) -> anyhow::Result<()> {
+        let changed = || {
+            format!(
+                "wordlist {} was replaced after it was loaded",
+                self.basedir.display()
+            )
+        };
+        let current = read_meta(&self.basedir).with_context(changed)?;
+        if parse_hash(&current.list_hash)? != parse_hash(&self.meta.list_hash)?
+            || current.list_len != self.meta.list_len
+        {
+            bail!(changed());
+        }
+        Ok(())
+    }
+
+    /// Open a file of the wordlist directory.
+    fn open(&self, name: impl AsRef<Path>) -> anyhow::Result<BufReader<File>> {
+        Ok(BufReader::new(open_file(&self.basedir.join(name))?))
     }
 
     /// Identity of this wordlist, derived from the SHA-256 of its de-duplicated
@@ -146,7 +181,11 @@ impl WordList {
         uuid_from_hash(&self.meta.list_hash)
     }
 
-    /// SHA-256 of the de-duplicated `list.txt`, lowercase hex.
+    /// SHA-256 of the de-duplicated words, each followed by one newline, as
+    /// lowercase hex.
+    ///
+    /// This is the hash of the `list.txt` file unless its last line has no
+    /// newline: the hash does not depend on that.
     pub fn list_hash(&self) -> &str {
         &self.meta.list_hash
     }
@@ -161,14 +200,24 @@ impl WordList {
         self.meta.removed_duplicates
     }
 
-    /// Recompute the canonical SHA-256 of `list.txt` and compare it with the
-    /// recorded hash. This reads the whole file, so it is not part of
+    /// Read the wordlist's files completely and compare them with the hashes
+    /// recorded at import. This is too slow for large lists to be part of
     /// [`WordList::load`].
+    ///
+    /// Covers `list.txt` and the index files. Wordlists imported by earlier
+    /// versions have no hashes for the index files; for those only `list.txt`
+    /// is checked, and importing the list again adds the hashes. `bloom.bin`
+    /// has its own checksum, which is checked whenever it is loaded.
     pub fn verify_hash(&self) -> anyhow::Result<()> {
-        let path = self.basedir.join("list.txt");
-        let actual = sha256_canonical_file(&path)?;
-        if hex::encode(actual) != self.meta.list_hash {
+        self.check_unchanged()?;
+        let actual = sha256_canonical_file(&self.basedir.join(LIST_FILE))?;
+        if actual != parse_hash(&self.meta.list_hash)? {
             bail!("wordlist content does not match the recorded hash");
+        }
+        for (name, expected) in &self.meta.index_hashes {
+            if sha256_file(&self.basedir.join(name))? != parse_hash(expected)? {
+                bail!("index file {name:?} does not match the recorded hash");
+            }
         }
         Ok(())
     }
@@ -204,6 +253,19 @@ impl WordList {
                 self.meta.size
             );
         }
+        // Every word takes at least one byte, its newline or, for the last one,
+        // a character.
+        if self.meta.size as u64 > self.meta.list_len {
+            bail!(
+                "corrupt metadata: {} words in {} bytes",
+                self.meta.size,
+                self.meta.list_len
+            );
+        }
+        for (name, hash) in &self.meta.index_hashes {
+            check_file_name(name)?;
+            parse_hash(hash)?;
+        }
         for (n, file) in &self.meta.word_index_files {
             if *n == 0 {
                 bail!("corrupt metadata: word index {file:?} has step 0");
@@ -219,7 +281,7 @@ impl WordList {
             check_file_name(&sorted.offsets)?;
         }
         let list_path = self.basedir.join("list.txt");
-        let list_len = metadata(&list_path)?.len();
+        let list_len = file_len(&list_path)?;
         if list_len != self.meta.list_len {
             bail!(
                 "wordlist changed: list.txt is {list_len} bytes, expected {}",
@@ -229,7 +291,7 @@ impl WordList {
         for (n, file) in &self.meta.word_index_files {
             let path = self.basedir.join(file);
             let expected = 8 * expected_index_entries(self.meta.size, *n);
-            let found = metadata(&path)?.len();
+            let found = file_len(&path)?;
             if found != expected {
                 bail!(
                     "corrupt index {file:?}: {found} bytes, expected {expected} for {} words",
@@ -238,28 +300,28 @@ impl WordList {
             }
         }
         if let Some(sorted) = &self.meta.sorted {
-            if sorted.unique_words > self.meta.size {
+            if sorted.unique_words != self.meta.size {
                 bail!(
-                    "corrupt sorted index: {} distinct words for {} words",
+                    "corrupt sorted index: it holds {} of {} words",
                     sorted.unique_words,
                     self.meta.size
                 );
             }
-            let words_len = metadata(self.basedir.join(&sorted.words))?.len();
+            let words_len = file_len(&self.basedir.join(&sorted.words))?;
             if words_len != sorted.words_len {
                 bail!(
                     "corrupt sorted word list: {words_len} bytes, expected {}",
                     sorted.words_len
                 );
             }
-            let indices_len = metadata(self.basedir.join(&sorted.indices))?.len();
+            let indices_len = file_len(&self.basedir.join(&sorted.indices))?;
             let expected_indices = 4 * sorted.unique_words as u64;
             if indices_len != sorted.indices_len || indices_len != expected_indices {
                 bail!(
                     "corrupt sorted index file: {indices_len} bytes, expected {expected_indices}"
                 );
             }
-            let offsets_len = metadata(self.basedir.join(&sorted.offsets))?.len();
+            let offsets_len = file_len(&self.basedir.join(&sorted.offsets))?;
             let expected_offsets = 8 * num_blocks(sorted.unique_words, sorted.checkpoint) as u64;
             if offsets_len != sorted.offsets_len || offsets_len != expected_offsets {
                 bail!(
@@ -399,52 +461,10 @@ impl WordList {
     /// Returns an error if `list.txt` ends before the number of words recorded
     /// in the metadata, rather than silently returning fewer words.
     pub fn load_candidates(&self, r: Range<usize>) -> anyhow::Result<Vec<PasswordCandidate>> {
-        let r = r.start..r.end.min(self.meta.size);
-        if r.start >= r.end {
-            return Ok(Vec::new());
-        }
-        let wordlist_path = self.basedir.join("list.txt");
-        let mut ret = Vec::new();
-        let mut f: BufReader<File>;
-        let mut word_index: usize;
-        let mut buf = Vec::new();
-
-        if let Some((n, file)) = self.meta.word_index_files.iter().next() {
-            let word_index_path = self.basedir.join(file);
-            let i = r.start / *n;
-            let mut rdr = BufReader::new(File::open(&word_index_path)?);
-            rdr.seek(SeekFrom::Start(8 * i as u64))?;
-            let mut buf8 = [0u8; 8];
-            rdr.read_exact(&mut buf8)?;
-            let byte_index = u64::from_be_bytes(buf8);
-            f = BufReader::new(File::open(&wordlist_path)?);
-            f.seek(SeekFrom::Start(byte_index))?;
-            word_index = *n * i;
-        } else {
-            f = BufReader::new(File::open(&wordlist_path)?);
-            word_index = 0;
-        }
-
-        while word_index < r.start {
-            buf.clear();
-            if f.read_until(b'\n', &mut buf)? == 0 {
-                bail!("{}", truncated_list_message(word_index, self.meta.size));
-            }
-            word_index += 1;
-        }
-        while word_index < r.end {
-            buf.clear();
-            if f.read_until(b'\n', &mut buf)? == 0 {
-                bail!("{}", truncated_list_message(word_index, self.meta.size));
-            }
-            word_index += 1;
-            let mut l = buf.len();
-            if l > 0 && buf[l - 1] == b'\n' {
-                l -= 1;
-            }
-            ret.push(buf[..l].to_vec());
-        }
-        Ok(ret)
+        let mut stream = self.stream_candidates(r)?;
+        let words = stream.by_ref().collect();
+        stream.finish()?;
+        Ok(words)
     }
 
     /// Stream words in the given range, opening the file once.
@@ -454,102 +474,80 @@ impl WordList {
     /// [`WordListRangeIter::finish`] afterwards to find out whether the stream
     /// was complete.
     pub fn stream_candidates(&self, r: Range<usize>) -> anyhow::Result<WordListRangeIter> {
-        let wordlist_path = self.basedir.join("list.txt");
-        let mut reader = BufReader::new(File::open(&wordlist_path)?);
-        let end = r.end.min(self.meta.size);
-        if r.start >= end {
-            return Ok(WordListRangeIter {
-                reader,
-                buf: Vec::new(),
-                remaining: 0,
-                position: end,
-                size: self.meta.size,
-                error: None,
-            });
-        }
+        self.stream_ranges(vec![r])
+    }
 
-        if let Some((n, file)) = self.meta.word_index_files.iter().next() {
-            let idx_path = self.basedir.join(file);
-            let i = r.start / *n;
-            let mut idx_rdr = BufReader::new(File::open(&idx_path)?);
-            idx_rdr.seek(SeekFrom::Start(8 * i as u64))?;
-            let mut buf8 = [0u8; 8];
-            idx_rdr.read_exact(&mut buf8)?;
-            reader.seek(SeekFrom::Start(u64::from_be_bytes(buf8)))?;
-            let mut word_index = *n * i;
-            let mut skip_buf = Vec::new();
-            while word_index < r.start {
-                skip_buf.clear();
-                if reader.read_until(b'\n', &mut skip_buf)? == 0 {
-                    bail!("{}", truncated_list_message(word_index, self.meta.size));
-                }
-                word_index += 1;
-            }
-        } else {
-            let mut skip_buf = Vec::new();
-            for word_index in 0..r.start {
-                skip_buf.clear();
-                if reader.read_until(b'\n', &mut skip_buf)? == 0 {
-                    bail!("{}", truncated_list_message(word_index, self.meta.size));
-                }
-            }
-        }
-
-        Ok(WordListRangeIter {
+    /// Stream the words of several ranges, which must be ascending, with the
+    /// same files. See [`WordList::stream_candidates`].
+    pub(crate) fn stream_ranges(
+        &self,
+        ranges: Vec<Range<usize>>,
+    ) -> anyhow::Result<WordListRangeIter> {
+        let reader = self.open(LIST_FILE)?;
+        let index = match self.meta.word_index_files.iter().next() {
+            Some((step, file)) => Some(WordIndexReader {
+                step: *step,
+                reader: self.open(file)?,
+                next_entry: 0,
+            }),
+            None => None,
+        };
+        self.check_unchanged()?;
+        let mut stream = WordListRangeIter {
             reader,
+            index,
             buf: Vec::new(),
-            remaining: end - r.start,
-            position: r.start,
+            ranges: ranges.into_iter(),
+            end: 0,
+            position: 0,
+            offset: 0,
             size: self.meta.size,
+            list_len: self.meta.list_len,
             error: None,
-        })
+        };
+        // Report a first range that cannot be reached here, not in `finish`.
+        stream.start_next_range()?;
+        Ok(stream)
     }
 
     /// Get a single word by its original index.
+    ///
+    /// `None` means that there is no such word or that it could not be read;
+    /// [`WordList::try_get`] tells the two apart.
     pub fn get(&self, i: usize) -> Option<PasswordCandidate> {
-        let mut data = self.load_candidates(i..i + 1).ok()?;
-        if data.is_empty() {
-            None
-        } else {
-            Some(data.remove(0))
-        }
+        self.try_get(i).ok().flatten()
+    }
+
+    /// Get a single word by its original index, or `None` if the index is past
+    /// the end of the wordlist.
+    pub fn try_get(&self, i: usize) -> anyhow::Result<Option<PasswordCandidate>> {
+        Ok(self.load_candidates(i..i.saturating_add(1))?.pop())
     }
 
     /// Find the original index of a word.
     ///
-    /// Uses the sorted index when available and falls back to a linear scan if
-    /// the wordlist has no sorted files or the sorted lookup fails. For
-    /// duplicate words the first occurrence is returned.
+    /// `None` means that the word is not in the list or that the list could not
+    /// be read; [`WordList::try_find`] tells the two apart.
     pub fn find(&self, candidate: &[u8]) -> Option<u32> {
+        self.try_find(candidate).ok().flatten()
+    }
+
+    /// Find the original index of a word, or `None` if it is not in the list.
+    ///
+    /// Uses the sorted index when available and falls back to a linear scan if
+    /// the wordlist has no sorted files or the sorted lookup fails. For many
+    /// lookups use [`WordList::sorted_reader`], which keeps the files open.
+    pub fn try_find(&self, candidate: &[u8]) -> anyhow::Result<Option<u32>> {
         if let Ok(Some(mut reader)) = self.sorted_reader()
             && let Ok(found) = reader.find(candidate)
         {
-            return found;
+            return Ok(found);
         }
-        self.find_linear(candidate)
-    }
-
-    fn find_linear(&self, candidate: &[u8]) -> Option<u32> {
-        let wordlist_path = self.basedir.join("list.txt");
-        let mut reader = BufReader::new(File::open(&wordlist_path).ok()?);
-        let mut buf = Vec::new();
-        let mut index: u32 = 0;
-        loop {
-            buf.clear();
-            let n = reader.read_until(b'\n', &mut buf).ok()?;
-            if n == 0 {
-                break;
-            }
-            let mut l = buf.len();
-            if l > 0 && buf[l - 1] == b'\n' {
-                l -= 1;
-            }
-            if buf[..l] == *candidate {
-                return Some(index);
-            }
-            index = index.checked_add(1)?;
-        }
-        None
+        let mut words = self.stream_candidates(0..self.len())?;
+        let found = words.by_ref().position(|word| word == candidate);
+        words.finish()?;
+        // `load` caps the number of words at u32::MAX
+        Ok(found.map(|index| index as u32))
     }
 
     /// Stream `(word, original index)` pairs from the sorted word list, in
@@ -560,8 +558,9 @@ impl WordList {
         let Some(sorted) = &self.meta.sorted else {
             return Ok(None);
         };
-        let words = BufReader::new(File::open(self.basedir.join(&sorted.words))?);
-        let indices = BufReader::new(File::open(self.basedir.join(&sorted.indices))?);
+        let words = self.open(&sorted.words)?;
+        let indices = self.open(&sorted.indices)?;
+        self.check_unchanged()?;
         Ok(Some(SortedWordIter {
             words,
             indices,
@@ -569,12 +568,14 @@ impl WordList {
         }))
     }
 
-    /// Start building the bloom filter in a background thread, if one is not
-    /// already present. Returns the join handle so callers may wait for it;
-    /// `WordList::load` spawns this automatically and ignores the handle.
+    /// Build the bloom filter in a background thread, if one is not already
+    /// present, so that a later [`difference`](crate::setops::difference) does
+    /// not have to. Returns the join handle so callers may wait for it.
     ///
-    /// Failures are intentionally ignored: the filter is a cache and [`bloom`]
-    /// rebuilds it synchronously when required.
+    /// Nothing starts this automatically. Failures are ignored: the filter is a
+    /// cache and [`bloom`] builds it when required. A process that exits during
+    /// the build can leave a temporary `.bloom-*` file behind; join the handle
+    /// to avoid that.
     ///
     /// [`bloom`]: WordList::bloom
     pub fn spawn_bloom_build(&self) -> Option<std::thread::JoinHandle<()>> {
@@ -587,37 +588,54 @@ impl WordList {
             .ok()
     }
 
-    /// The wordlist's bloom filter, loaded from `bloom.bin` and built and
-    /// persisted first if absent, stale or unreadable.
+    /// The wordlist's bloom filter, loaded from `bloom.bin`, or built and saved
+    /// there if it is absent, stale or damaged.
     ///
-    /// Built lazily, at most once: wordlists never used as a coverage never pay
-    /// for one. A failed or truncated file is rebuilt; the write goes to a
-    /// temporary file first and is renamed into place.
+    /// Wordlists never used as a coverage never pay for one. Saving is best
+    /// effort: in a directory that cannot be written to, every call builds the
+    /// filter again.
+    ///
+    /// Fails if `list.txt` cannot be read completely or does not have the
+    /// recorded hash, since a filter of other words would hide words that are
+    /// in the list.
     pub fn bloom(&self) -> anyhow::Result<Bloom> {
         let n = self.len() as u64;
         let list_hash = parse_hash(&self.meta.list_hash)?;
-        let path = self.basedir.join(BLOOM_FILE);
-        if let Ok(data) = std::fs::read(&path)
+        if let Ok(data) = std::fs::read(self.basedir.join(BLOOM_FILE))
             && let Some(bloom) = Bloom::decode(&data, n, &list_hash)
         {
             return Ok(bloom);
         }
         let (num_bits, num_hashes) = Bloom::optimal_params(n);
         let mut bloom = Bloom::empty(num_bits, num_hashes);
-        // A filter missing words would give false negatives, so it must
-        // never be persisted from an incomplete read.
+        let mut hasher = Sha256::new();
         let mut words = self.stream_candidates(0..self.len())?;
         for word in words.by_ref() {
             bloom.insert(&word);
+            hasher.update(&word);
+            hasher.update(b"\n");
         }
         words.finish()?;
+        if <[u8; 32]>::from(hasher.finalize()) != list_hash {
+            bail!(
+                "content of {} does not match the recorded hash",
+                self.basedir.join(LIST_FILE).display()
+            );
+        }
+        // The filter is complete; without a saved copy it is only slower.
+        let _ = self.save_bloom(&bloom.encode(n, &list_hash));
+        Ok(bloom)
+    }
+
+    fn save_bloom(&self, data: &[u8]) -> anyhow::Result<()> {
         let mut tmp = shared_tempfile_builder()
             .prefix(".bloom-")
             .tempfile_in(&self.basedir)?;
-        tmp.write_all(&bloom.encode(n, &list_hash))?;
+        tmp.write_all(data)?;
         tmp.as_file().sync_all()?;
-        tmp.persist(&path).map_err(|e| e.error)?;
-        Ok(bloom)
+        tmp.persist(self.basedir.join(BLOOM_FILE))
+            .map_err(|e| e.error)?;
+        Ok(())
     }
 
     /// Open a reader for exact lookups over the sorted index.
@@ -629,8 +647,25 @@ impl WordList {
         let Some(sorted) = &self.meta.sorted else {
             return Ok(None);
         };
-        Ok(Some(SortedIndexReader::open(&self.basedir, sorted)?))
+        let reader = SortedIndexReader::open(&self.basedir, sorted)?;
+        self.check_unchanged()?;
+        Ok(Some(reader))
     }
+}
+
+fn open_file(path: &Path) -> anyhow::Result<File> {
+    File::open(path).with_context(|| format!("opening {}", path.display()))
+}
+
+fn file_len(path: &Path) -> anyhow::Result<u64> {
+    let md = metadata(path).with_context(|| format!("opening {}", path.display()))?;
+    Ok(md.len())
+}
+
+fn read_meta(basedir: &Path) -> anyhow::Result<WordListMeta> {
+    let path = basedir.join(META_FILE);
+    serde_json::from_reader(BufReader::new(open_file(&path)?))
+        .with_context(|| format!("reading {}", path.display()))
 }
 
 /// Check the arguments shared by all imports, before anything is written.
@@ -693,14 +728,24 @@ fn build_import(dir: &Path, step: usize) -> anyhow::Result<WordListMeta> {
             build.meta.unique_words
         );
     }
+    let index_hashes = [
+        &index_name,
+        &build.meta.words,
+        &build.meta.indices,
+        &build.meta.offsets,
+    ]
+    .into_iter()
+    .map(|name| Ok((name.clone(), hex::encode(sha256_file(&dir.join(name))?))))
+    .collect::<anyhow::Result<_>>()?;
     let meta = WordListMeta {
         size,
-        list_len: metadata(&list_path)?.len(),
+        list_len: file_len(&list_path)?,
         list_hash: hex::encode(build.list_hash),
         source_hash: hex::encode(build.source_hash),
         removed_duplicates: build.removed_duplicates,
         word_index_files: HashMap::from([(step, index_name)]),
         sorted: Some(build.meta),
+        index_hashes,
     };
     let mut writer = BufWriter::new(File::create(dir.join(META_FILE))?);
     serde_json::to_writer(&mut writer, &meta)?;
@@ -726,8 +771,7 @@ fn install_import(staging: &Path, basedir: &Path, meta: &WordListMeta) -> anyhow
 
     remove_if_exists(&basedir.join(META_FILE))?;
     // A filter from an earlier import describes other content. The header check
-    // would reject it anyway; removing it lets `load` start a fresh background
-    // build instead of deferring it to first use.
+    // would reject it anyway.
     remove_if_exists(&basedir.join(BLOOM_FILE))?;
     sync_dir(basedir);
     for name in names {
@@ -806,7 +850,7 @@ fn expected_index_entries(size: usize, n: usize) -> u64 {
 /// SHA-256 of a file's words in canonical form: each word followed by a single
 /// newline, independent of the input's trailing-newline convention.
 fn sha256_canonical_file(path: &Path) -> anyhow::Result<[u8; 32]> {
-    let mut f = BufReader::new(File::open(path)?);
+    let mut f = BufReader::new(open_file(path)?);
     let mut hasher = Sha256::new();
     let mut buf = Vec::new();
     loop {
@@ -824,7 +868,14 @@ fn sha256_canonical_file(path: &Path) -> anyhow::Result<[u8; 32]> {
     Ok(hasher.finalize().into())
 }
 
-/// Parse a lowercase SHA-256 hex string.
+/// SHA-256 of a file's raw bytes.
+fn sha256_file(path: &Path) -> anyhow::Result<[u8; 32]> {
+    let mut hasher = Sha256::new();
+    std::io::copy(&mut open_file(path)?, &mut hasher)
+        .with_context(|| format!("reading {}", path.display()))?;
+    Ok(hasher.finalize().into())
+}
+
 /// Check that a file name recorded in the metadata names a file directly
 /// inside the wordlist directory, so a crafted `meta.json` cannot point
 /// reads at arbitrary paths.
@@ -836,6 +887,7 @@ fn check_file_name(file: &Path) -> anyhow::Result<()> {
     }
 }
 
+/// Parse a SHA-256 hex string in either case.
 fn parse_hash(hex_hash: &str) -> anyhow::Result<[u8; 32]> {
     let mut out = [0u8; 32];
     hex::decode_to_slice(hex_hash, &mut out)
@@ -858,23 +910,63 @@ fn uuid_from_bytes(hash: &[u8; 32]) -> Uuid {
     Uuid::new_v8(bytes)
 }
 
-/// Streaming iterator over a range of words in a wordlist file.
-///
-/// Opens the file once and reads words sequentially, yielding one at a time.
 fn truncated_list_message(found: usize, expected: usize) -> String {
     format!("list.txt ended after {found} words, but the metadata records {expected}")
 }
 
-/// Streaming iterator over a range of a wordlist, see
+/// Read a line into `buf`, without its newline. Returns the number of bytes
+/// read, 0 at the end of the file, and whether there was a newline.
+fn read_line(reader: &mut impl BufRead, buf: &mut Vec<u8>) -> std::io::Result<(usize, bool)> {
+    buf.clear();
+    let n = reader.read_until(b'\n', buf)?;
+    let terminated = buf.last() == Some(&b'\n');
+    if terminated {
+        buf.pop();
+    }
+    Ok((n, terminated))
+}
+
+/// Reader for `word_index-<N>.bin`.
+struct WordIndexReader {
+    step: usize,
+    reader: BufReader<File>,
+    /// the entry at the reader's position
+    next_entry: usize,
+}
+
+impl WordIndexReader {
+    /// Byte offset of word `entry * step`.
+    fn offset(&mut self, entry: usize) -> anyhow::Result<u64> {
+        // Relative, to keep the buffer when the entry is nearby.
+        self.reader
+            .seek_relative(8 * (entry as i64 - self.next_entry as i64))?;
+        let mut buf = [0u8; 8];
+        self.reader
+            .read_exact(&mut buf)
+            .context("reading the word index")?;
+        self.next_entry = entry + 1;
+        Ok(u64::from_be_bytes(buf))
+    }
+}
+
+/// Streaming iterator over ranges of a wordlist, see
 /// [`WordList::stream_candidates`].
 pub struct WordListRangeIter {
     reader: BufReader<File>,
+    index: Option<WordIndexReader>,
     buf: Vec<u8>,
-    remaining: usize,
-    /// index of the next word to be read
+    /// ranges not started yet, ascending
+    ranges: std::vec::IntoIter<Range<usize>>,
+    /// end of the current range
+    end: usize,
+    /// index of the next word in the file
     position: usize,
+    /// byte offset of that word
+    offset: u64,
     /// number of words recorded in the metadata
     size: usize,
+    /// length of `list.txt` recorded in the metadata
+    list_len: u64,
     /// the error that ended the iteration early, if any
     error: Option<anyhow::Error>,
 }
@@ -884,13 +976,56 @@ impl WordListRangeIter {
     ///
     /// Returns the read error, or a truncation error if `list.txt` ended
     /// before the requested range, that ended the iteration early. Call it
-    /// after iterating: a stream that has not been exhausted is not checked
-    /// for words it has not reached yet.
-    pub fn finish(&mut self) -> anyhow::Result<()> {
-        match self.error.take() {
+    /// after iterating, for example over [`by_ref`](Iterator::by_ref): a stream
+    /// that has not been exhausted is not checked for words it has not reached
+    /// yet.
+    pub fn finish(self) -> anyhow::Result<()> {
+        match self.error {
             Some(e) => Err(e),
             None => Ok(()),
         }
+    }
+
+    /// Read the word at `position` into `buf`.
+    fn read_word(&mut self) -> anyhow::Result<()> {
+        let (n, terminated) =
+            read_line(&mut self.reader, &mut self.buf).context("reading list.txt")?;
+        self.offset += n as u64;
+        // Only the last word may lack a newline, and only if the file always
+        // ended there; otherwise this is the first part of a word.
+        if n == 0 || (!terminated && self.offset != self.list_len) {
+            bail!(truncated_list_message(self.position, self.size));
+        }
+        self.position += 1;
+        Ok(())
+    }
+
+    /// Move to the first word of the next non-empty range. Leaves the stream at
+    /// its end if there is none.
+    fn start_next_range(&mut self) -> anyhow::Result<()> {
+        let size = self.size;
+        let Some(range) = self.ranges.find(|r| r.start < r.end.min(size)) else {
+            return Ok(());
+        };
+        debug_assert!(range.start >= self.position, "ranges must be ascending");
+        if let Some(index) = &mut self.index {
+            let entry = range.start / index.step;
+            // Reading on is cheaper unless the entry lies ahead.
+            if entry * index.step > self.position {
+                let offset = index.offset(entry)?;
+                if offset < self.offset || offset > self.list_len {
+                    bail!("corrupt word index: entry {entry} points to byte {offset}");
+                }
+                self.reader.seek_relative((offset - self.offset) as i64)?;
+                self.offset = offset;
+                self.position = entry * index.step;
+            }
+        }
+        while self.position < range.start {
+            self.read_word()?;
+        }
+        self.end = range.end.min(size);
+        Ok(())
     }
 }
 
@@ -898,30 +1033,25 @@ impl Iterator for WordListRangeIter {
     type Item = PasswordCandidate;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.remaining == 0 {
+        if self.error.is_some() {
             return None;
         }
-        self.buf.clear();
-        let n = match self.reader.read_until(b'\n', &mut self.buf) {
-            Ok(n) => n,
-            Err(e) => {
-                self.remaining = 0;
-                self.error = Some(anyhow::Error::from(e).context("reading list.txt"));
-                return None;
+        let read = if self.position < self.end {
+            self.read_word()
+        } else {
+            match self.start_next_range() {
+                Ok(()) if self.position >= self.end => return None,
+                Ok(()) => self.read_word(),
+                Err(e) => Err(e),
             }
         };
-        if n == 0 {
-            self.remaining = 0;
-            self.error = Some(anyhow!(truncated_list_message(self.position, self.size)));
-            return None;
+        match read {
+            Ok(()) => Some(self.buf.clone()),
+            Err(e) => {
+                self.error = Some(e);
+                None
+            }
         }
-        self.remaining -= 1;
-        self.position += 1;
-        let mut l = self.buf.len();
-        if l > 0 && self.buf[l - 1] == b'\n' {
-            l -= 1;
-        }
-        Some(self.buf[..l].to_vec())
     }
 }
 
@@ -1177,7 +1307,8 @@ fn write_sorted_files(
 /// Streaming iterator over the sorted word list.
 ///
 /// Yields `(word, original index)` in ascending byte order. Words are unique;
-/// for duplicates the first original index is stored.
+/// for duplicates the first original index is stored. The iteration ends after
+/// the first error.
 pub struct SortedWordIter {
     words: BufReader<File>,
     indices: BufReader<File>,
@@ -1191,27 +1322,40 @@ impl Iterator for SortedWordIter {
         if self.remaining == 0 {
             return None;
         }
-        let mut buf = Vec::new();
-        match self.words.read_until(b'\n', &mut buf) {
-            Ok(0) => {
-                self.remaining = 0;
-                return None;
-            }
-            Ok(_) => {}
-            Err(e) => return Some(Err(anyhow::Error::from(e))),
+        let item = self.read_entry();
+        match item {
+            Ok(_) => self.remaining -= 1,
+            // Words and indices may no longer line up, so do not go on.
+            Err(_) => self.remaining = 0,
         }
-        let mut l = buf.len();
-        if l > 0 && buf[l - 1] == b'\n' {
-            l -= 1;
-        }
-        buf.truncate(l);
-        let mut idx_buf = [0u8; 4];
-        if let Err(e) = self.indices.read_exact(&mut idx_buf) {
-            return Some(Err(anyhow::Error::from(e).context("truncated sorted index")));
-        }
-        self.remaining -= 1;
-        Some(Ok((buf, u32::from_be_bytes(idx_buf))))
+        Some(item)
     }
+}
+
+impl SortedWordIter {
+    fn read_entry(&mut self) -> anyhow::Result<(PasswordCandidate, u32)> {
+        let mut word = Vec::new();
+        read_sorted_word(&mut self.words, &mut word)?;
+        Ok((word, read_sorted_index(&mut self.indices)?))
+    }
+}
+
+/// Read a word of `sorted.txt` into `buf`. Every word there ends with a
+/// newline, so anything else means that the file was cut short.
+fn read_sorted_word(words: &mut impl BufRead, buf: &mut Vec<u8>) -> anyhow::Result<()> {
+    let (_, terminated) = read_line(words, buf).context("reading the sorted word list")?;
+    if !terminated {
+        bail!("the sorted word list ends early");
+    }
+    Ok(())
+}
+
+fn read_sorted_index(indices: &mut impl Read) -> anyhow::Result<u32> {
+    let mut buf = [0u8; 4];
+    indices
+        .read_exact(&mut buf)
+        .context("reading the sorted index")?;
+    Ok(u32::from_be_bytes(buf))
 }
 
 /// Exact word lookup over the sorted index.
@@ -1229,15 +1373,21 @@ pub struct SortedIndexReader {
 
 impl SortedIndexReader {
     fn open(basedir: &Path, meta: &SortedIndexMeta) -> anyhow::Result<SortedIndexReader> {
-        let offsets_data = std::fs::read(basedir.join(&meta.offsets))?;
+        let mut offsets_data = Vec::new();
+        open_file(&basedir.join(&meta.offsets))?
+            .read_to_end(&mut offsets_data)
+            .context("reading the sorted offsets")?;
         let (chunks, rest) = offsets_data.as_chunks::<8>();
-        if !rest.is_empty() {
-            bail!("corrupt sorted offsets file: length is not a multiple of 8");
+        if !rest.is_empty() || chunks.len() != num_blocks(meta.unique_words, meta.checkpoint) {
+            bail!(
+                "corrupt sorted offsets file: unexpected length {}",
+                offsets_data.len()
+            );
         }
         let offsets = chunks.iter().map(|c| u64::from_be_bytes(*c)).collect();
         Ok(SortedIndexReader {
-            words: BufReader::new(File::open(basedir.join(&meta.words))?),
-            indices: BufReader::new(File::open(basedir.join(&meta.indices))?),
+            words: BufReader::new(open_file(&basedir.join(&meta.words))?),
+            indices: BufReader::new(open_file(&basedir.join(&meta.indices))?),
             offsets,
             checkpoint: meta.checkpoint,
             unique_words: meta.unique_words,
@@ -1270,18 +1420,9 @@ impl SortedIndexReader {
         self.indices.seek(SeekFrom::Start(4 * start as u64))?;
         let mut buf = Vec::new();
         for _ in start..end {
-            buf.clear();
-            if self.words.read_until(b'\n', &mut buf)? == 0 {
-                break;
-            }
-            let mut l = buf.len();
-            if l > 0 && buf[l - 1] == b'\n' {
-                l -= 1;
-            }
-            let mut idx_buf = [0u8; 4];
-            self.indices.read_exact(&mut idx_buf)?;
-            let index = u32::from_be_bytes(idx_buf);
-            match buf[..l].cmp(word) {
+            read_sorted_word(&mut self.words, &mut buf)?;
+            let index = read_sorted_index(&mut self.indices)?;
+            match buf.as_slice().cmp(word) {
                 std::cmp::Ordering::Less => {}
                 std::cmp::Ordering::Equal => return Ok(Some(index)),
                 std::cmp::Ordering::Greater => return Ok(None),
@@ -1293,12 +1434,7 @@ impl SortedIndexReader {
     fn read_word_at(&mut self, offset: u64) -> anyhow::Result<Vec<u8>> {
         self.words.seek(SeekFrom::Start(offset))?;
         let mut buf = Vec::new();
-        self.words.read_until(b'\n', &mut buf)?;
-        let mut l = buf.len();
-        if l > 0 && buf[l - 1] == b'\n' {
-            l -= 1;
-        }
-        buf.truncate(l);
+        read_sorted_word(&mut self.words, &mut buf)?;
         Ok(buf)
     }
 }
@@ -1373,6 +1509,7 @@ mod test {
             removed_duplicates: 0,
             word_index_files: HashMap::new(),
             sorted: None,
+            index_hashes: BTreeMap::new(),
         };
         let meta_path = tempdir.path().join("meta.json");
         let w = BufWriter::new(File::create(&meta_path).unwrap());
@@ -1538,7 +1675,7 @@ mod test {
     }
 
     /// A loaded five-word list whose `list.txt` is then cut down to two words.
-    /// A placeholder `bloom.bin` keeps `load` from starting a background build.
+    /// The placeholder `bloom.bin` shows whether a filter was saved.
     fn _truncated_wordlist() -> (TempDir, WordList) {
         let tempdir = _setup_wordlist(b"one\ntwo\nthree\nfour\nfive");
         std::fs::write(tempdir.path().join(BLOOM_FILE), b"placeholder").unwrap();
@@ -2135,8 +2272,6 @@ mod test {
     fn _reimport_dir(contents: &[u8]) -> (TempDir, WordList) {
         let dir = tempfile::tempdir().unwrap();
         let wl = WordList::import_from_reader(contents, dir.path().to_path_buf(), Some(2)).unwrap();
-        // Let the background filter build finish, so that nothing else writes
-        // to the directory during the test.
         wl.bloom().unwrap();
         (dir, wl)
     }
@@ -2346,5 +2481,304 @@ mod test {
                 "word_index-2.bin"
             ]
         );
+    }
+
+    fn _overwrite(dir: &TempDir, name: &str, data: &[u8]) {
+        std::fs::write(dir.path().join(name), data).unwrap();
+    }
+
+    #[test]
+    fn test_short_sorted_list_is_error() {
+        // cut at a line boundary and inside a word
+        for cut in [&b"alpha\nbeta\n"[..], b"alpha\nbeta\nde", b""] {
+            let (dir, wl) = _import_wordlist(b"delta\nalpha\ngamma\nbeta\n");
+            let mut open_reader = wl.sorted_reader().unwrap().unwrap();
+            _overwrite(&dir, SORTED_WORDS_FILE, cut);
+
+            let mut sorted = wl.stream_sorted().unwrap().unwrap();
+            let items: Vec<_> = sorted.by_ref().collect();
+            assert!(items.last().unwrap().is_err());
+            assert!(items.iter().rev().skip(1).all(|r| r.is_ok()));
+            assert!(sorted.next().is_none(), "the iteration ends after an error");
+
+            for reader in [&mut open_reader, &mut wl.sorted_reader().unwrap().unwrap()] {
+                assert!(reader.find(b"delta").is_err());
+                assert!(reader.find(b"gamma").is_err());
+            }
+            // the linear scan still finds it
+            assert_eq!(wl.try_find(b"gamma").unwrap(), Some(2));
+        }
+    }
+
+    #[test]
+    fn test_short_sorted_offsets_and_indices_are_errors() {
+        let words: String = (0..300).map(|i| format!("w{i:03}\n")).collect();
+        let (dir, wl) = _import_wordlist(words.as_bytes());
+        let offsets = std::fs::read(dir.path().join("sorted_offsets_128.bin")).unwrap();
+        _overwrite(&dir, "sorted_offsets_128.bin", &offsets[..8]);
+        assert!(wl.sorted_reader().is_err());
+
+        let (dir, wl) = _import_wordlist(b"one\ntwo\n");
+        _overwrite(&dir, SORTED_INDICES_FILE, &[0, 0, 0, 0]);
+        let mut sorted = wl.stream_sorted().unwrap().unwrap();
+        assert!(sorted.next().unwrap().is_ok());
+        assert!(sorted.next().unwrap().is_err());
+        assert!(sorted.next().is_none());
+    }
+
+    #[test]
+    fn test_list_cut_inside_a_word_is_error() {
+        for (contents, cut) in [
+            (&b"one\ntwo\nthree"[..], &b"one\ntwo\nthr"[..]),
+            (b"one\ntwo\nthree\n", b"one\ntwo\nthr"),
+            (b"one\ntwo\nthree\n", b"one\ntwo\nthree"),
+        ] {
+            let (dir, wl) = _import_wordlist(contents);
+            assert_eq!(_words(&wl).len(), 3);
+            _overwrite(&dir, "list.txt", cut);
+            let mut stream = wl.stream_candidates(0..3).unwrap();
+            assert_eq!(stream.by_ref().count(), 2);
+            assert!(stream.finish().is_err());
+            assert!(wl.load_candidates(2..3).is_err());
+        }
+    }
+
+    #[test]
+    fn test_handle_of_a_replaced_list_is_error() {
+        let (dir, old) = _import_wordlist(b"a\nb\nc\nd\n");
+        let path = dir.path().to_path_buf();
+        let all_fail = |wl: &WordList| {
+            assert!(wl.load_candidates(0..4).is_err());
+            assert!(wl.stream_candidates(0..4).is_err());
+            assert!(wl.stream_sorted().is_err());
+            assert!(wl.sorted_reader().is_err());
+            assert!(wl.try_find(b"a").is_err());
+            assert!(wl.try_get(0).is_err());
+            assert!(wl.bloom().is_err());
+            assert!(wl.verify_hash().is_err());
+        };
+
+        let new = WordList::import_from_reader(&b"w\nx\ny\nz\n"[..], path.clone(), None).unwrap();
+        all_fail(&old);
+        assert_eq!(_words(&new).len(), 4);
+
+        // importing the old content again makes the old handle valid again
+        WordList::import_from_reader(&b"a\nb\nc\nd\n"[..], path, None).unwrap();
+        assert_eq!(old.try_find(b"d").unwrap(), Some(3));
+        all_fail(&new);
+
+        // as during an import
+        std::fs::remove_file(dir.path().join("meta.json")).unwrap();
+        all_fail(&old);
+    }
+
+    #[test]
+    fn test_stream_ranges_matches_single_words() {
+        let words: Vec<String> = (0..200)
+            .map(|i| "x".repeat(i % 7) + &i.to_string())
+            .collect();
+        for step in [1, 2, 7, 64, 5000] {
+            let dir = tempfile::tempdir().unwrap();
+            let contents = words.join("\n");
+            let wl = WordList::import_from_reader(
+                contents.as_bytes(),
+                dir.path().to_path_buf(),
+                Some(step),
+            )
+            .unwrap();
+            for (gap, len) in [(1, 1), (3, 2), (50, 9), (1, 60)] {
+                let mut ranges = Vec::new();
+                let mut start = gap;
+                while start < words.len() {
+                    ranges.push(start..start + len);
+                    start += len + gap;
+                }
+                // an empty range and one past the end contribute nothing
+                ranges.insert(0, 0..0);
+                ranges.push(500..600);
+                let expected: Vec<&[u8]> = ranges
+                    .iter()
+                    .flat_map(|r| r.clone())
+                    .filter_map(|i| words.get(i).map(|w| w.as_bytes()))
+                    .collect();
+                let mut stream = wl.stream_ranges(ranges).unwrap();
+                let got: Vec<_> = stream.by_ref().collect();
+                stream.finish().unwrap();
+                assert_eq!(got, expected, "step {step}, gap {gap}, len {len}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_load_rejects_sorted_index_of_part_of_the_list() {
+        let (dir, _wl) = _import_wordlist(b"a\nb\nc\nd\ne\n");
+        let (part, _wl) = _import_wordlist(b"a\nb\nc\n");
+        let read = |dir: &TempDir| -> serde_json::Value {
+            serde_json::from_slice(&std::fs::read(dir.path().join("meta.json")).unwrap()).unwrap()
+        };
+        let mut meta = read(&dir);
+        meta["sorted"] = read(&part)["sorted"].clone();
+        for name in [
+            SORTED_WORDS_FILE,
+            SORTED_INDICES_FILE,
+            "sorted_offsets_128.bin",
+        ] {
+            std::fs::copy(part.path().join(name), dir.path().join(name)).unwrap();
+        }
+        _overwrite(&dir, "meta.json", &serde_json::to_vec(&meta).unwrap());
+        let err = WordList::load(dir.path().to_path_buf()).unwrap_err();
+        assert!(format!("{err:#}").contains("3 of 5 words"), "{err:#}");
+    }
+
+    #[test]
+    fn test_load_rejects_more_words_than_bytes() {
+        let load = |size: u64| {
+            _load_with_patched_meta(|m, _| {
+                m["size"] = size.into();
+                m["word_index_files"] = serde_json::json!({});
+                m["sorted"] = serde_json::Value::Null;
+            })
+        };
+        // the list is 14 bytes long
+        assert!(load(14).is_ok());
+        assert!(load(15).is_err());
+        assert!(load(4_000_000_000).is_err());
+    }
+
+    #[test]
+    fn test_load_checks_every_recorded_file_name() {
+        for field in ["words", "indices", "offsets"] {
+            let r = _load_with_patched_meta(|m, dir| {
+                let name = m["sorted"][field].as_str().unwrap().to_string();
+                m["sorted"][field] = dir.join(name).to_str().unwrap().into();
+            });
+            let err = format!("{:#}", r.unwrap_err());
+            assert!(err.contains("not a plain file name"), "{field}: {err}");
+        }
+        let r = _load_with_patched_meta(|m, _| {
+            m["index_hashes"] = serde_json::json!({"../x": "00".repeat(32)});
+        });
+        assert!(r.is_err());
+    }
+
+    #[test]
+    fn test_unreadable_list_is_not_reported_as_absent() {
+        let (dir, wl) = _import_wordlist(b"one\ntwo\n");
+        assert_eq!(wl.try_find(b"two").unwrap(), Some(1));
+        assert_eq!(wl.try_find(b"six").unwrap(), None);
+        assert_eq!(wl.try_get(1).unwrap(), Some(b"two".to_vec()));
+        assert_eq!(wl.try_get(2).unwrap(), None);
+        assert_eq!(wl.get(usize::MAX), None);
+
+        std::fs::remove_file(dir.path().join("list.txt")).unwrap();
+        std::fs::remove_file(dir.path().join(SORTED_WORDS_FILE)).unwrap();
+        let err = format!("{:#}", wl.try_find(b"two").unwrap_err());
+        assert!(err.contains("list.txt"), "names the file: {err}");
+        assert!(wl.try_get(1).is_err());
+        assert_eq!(wl.find(b"two"), None);
+        assert_eq!(wl.get(1), None);
+    }
+
+    #[test]
+    fn test_verify_hash_covers_index_files() {
+        for name in [
+            SORTED_WORDS_FILE,
+            SORTED_INDICES_FILE,
+            "sorted_offsets_128.bin",
+            "word_index-5000.bin",
+        ] {
+            let (dir, _wl) = _import_wordlist(b"one\ntwo\nthree\nfour\n");
+            let len = metadata(dir.path().join(name)).unwrap().len();
+            _overwrite(&dir, name, &vec![1u8; len as usize]);
+            let wl = WordList::load(dir.path().to_path_buf()).unwrap();
+            let err = wl.verify_hash().unwrap_err().to_string();
+            assert!(err.contains(name), "{err}");
+        }
+    }
+
+    #[test]
+    fn test_verify_hash_accepts_older_and_uppercase_metadata() {
+        let (dir, wl) = _import_wordlist(b"one\ntwo\n");
+        let path = dir.path().join("meta.json");
+        let mut meta: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+        meta.as_object_mut().unwrap().remove("index_hashes");
+        let upper = wl.list_hash().to_uppercase();
+        assert_ne!(upper, wl.list_hash());
+        meta["list_hash"] = upper.into();
+        std::fs::write(&path, serde_json::to_vec(&meta).unwrap()).unwrap();
+        WordList::load(dir.path().to_path_buf())
+            .unwrap()
+            .verify_hash()
+            .unwrap();
+        // handles compare the hash, not its spelling
+        assert_eq!(_words(&wl).len(), 2);
+    }
+
+    #[test]
+    fn test_bloom_is_not_built_from_other_words() {
+        let (dir, _wl) = _import_wordlist(b"letmein\nadmin\n");
+        _overwrite(&dir, "list.txt", b"letmexx\nadmin\n");
+        let wl = WordList::load(dir.path().to_path_buf()).unwrap();
+        assert!(wl.bloom().is_err());
+        assert!(!dir.path().join(BLOOM_FILE).exists());
+
+        _overwrite(&dir, "list.txt", b"letmein\nadmin\n");
+        assert!(wl.bloom().unwrap().contains(b"letmein"));
+    }
+
+    #[test]
+    fn test_bloom_works_when_it_cannot_be_saved() {
+        let (dir, wl) = _import_wordlist(b"one\ntwo\n");
+        // A non-empty directory in its place cannot be replaced by a file.
+        let blocker = dir.path().join(BLOOM_FILE);
+        std::fs::create_dir(&blocker).unwrap();
+        std::fs::write(blocker.join("x"), b"").unwrap();
+        assert!(wl.bloom().unwrap().contains(b"two"));
+        assert!(
+            _dir_listing(dir.path())
+                .iter()
+                .all(|n| !n.to_string_lossy().starts_with(".bloom-"))
+        );
+    }
+
+    #[test]
+    fn test_import_and_load_do_not_build_a_bloom_filter() {
+        for _ in 0..50 {
+            let (dir, _wl) = _import_wordlist(b"one\ntwo\n");
+            WordList::load(dir.path().to_path_buf()).unwrap();
+            assert!(!dir.path().join(BLOOM_FILE).exists());
+            dir.close().unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_relative_basedir_becomes_absolute() {
+        let (dir, _wl) = _import_wordlist(b"one\n");
+        let up: PathBuf = std::env::current_dir()
+            .unwrap()
+            .components()
+            .skip(1)
+            .map(|_| "..")
+            .collect();
+        let relative = up.join(dir.path().strip_prefix("/").unwrap());
+        assert!(relative.is_relative());
+        let wl = WordList::load(relative).unwrap();
+        assert!(wl.basedir().is_absolute());
+        assert_eq!(wl.get(0), Some(b"one".to_vec()));
+    }
+
+    #[test]
+    fn test_load_error_names_the_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = format!(
+            "{:#}",
+            WordList::load(dir.path().to_path_buf()).unwrap_err()
+        );
+        assert!(err.contains("meta.json"), "{err}");
+        let missing = dir.path().join("rockyou.txt");
+        let err = WordList::import(&missing, dir.path().to_path_buf(), None).unwrap_err();
+        assert!(format!("{err:#}").contains("rockyou.txt"), "{err:#}");
     }
 }

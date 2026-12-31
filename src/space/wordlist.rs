@@ -1,6 +1,6 @@
 use crate::{
     CandidateSpace, ConcreteSpace, InlineWordListSpace, PasswordCandidate, split_size,
-    wordlist::WordList,
+    wordlist::{WordList, WordListRangeIter},
 };
 use rust_decimal::{Decimal, prelude::ToPrimitive};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
@@ -12,8 +12,7 @@ use super::IndexSet;
 /// A password candidate space based on a wordlist.
 ///
 /// The space is a set of indices into an on-disk [`WordList`]; the words
-/// themselves stay on disk. `wordlist_id` is not stored separately: it is the
-/// UUID of the underlying wordlist, exposed through [`WordListSpace::wordlist_id`].
+/// themselves stay on disk.
 #[derive(Clone, Debug)]
 pub struct WordListSpace {
     /// the wordlist this space is based on
@@ -23,9 +22,9 @@ pub struct WordListSpace {
 }
 
 impl Serialize for WordListSpace {
-    /// Serializes as `{"wordlist_path": "..."}` plus `"indices": [[start,end],..]`
-    /// when the space does not cover the whole wordlist. Word lists larger than
-    /// the space are referenced, not embedded.
+    /// Serializes as `{"wordlist_path": "...", "wordlist_id": "..."}` plus
+    /// `"indices": [[start,end],..]` when the space does not cover the whole
+    /// wordlist. The words are referenced, not embedded.
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeStruct;
         let path = self
@@ -34,8 +33,9 @@ impl Serialize for WordListSpace {
             .to_str()
             .ok_or_else(|| serde::ser::Error::custom("wordlist path is not valid UTF-8"))?;
         let full = self.len() == Decimal::from(self.wordlist.len() as u64);
-        let mut state = serializer.serialize_struct("WordListSpace", if full { 1 } else { 2 })?;
+        let mut state = serializer.serialize_struct("WordListSpace", if full { 2 } else { 3 })?;
         state.serialize_field("wordlist_path", path)?;
+        state.serialize_field("wordlist_id", &self.wordlist_id())?;
         if !full {
             state.serialize_field("indices", &self.index_ranges())?;
         }
@@ -43,20 +43,44 @@ impl Serialize for WordListSpace {
     }
 }
 
+/// Deserialize an optional field that may be left out but not be `null`.
+fn non_null<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
+}
+
 impl<'de> Deserialize<'de> for WordListSpace {
+    /// Loads the wordlist and checks that it is the one the space was written
+    /// for. `wordlist_id` may be missing, and then any list at the path is
+    /// accepted. Unknown fields are rejected: a misspelt `indices` would
+    /// otherwise turn a part of the wordlist into all of it.
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
         struct Helper {
             wordlist_path: PathBuf,
+            #[serde(default, deserialize_with = "non_null")]
+            wordlist_id: Option<Uuid>,
+            #[serde(default, deserialize_with = "non_null")]
             indices: Option<Vec<(u32, u32)>>,
         }
+        // `{:#}` keeps the causes, such as the file that is missing.
+        let custom = |e: anyhow::Error| serde::de::Error::custom(format!("{e:#}"));
         let helper = Helper::deserialize(deserializer)?;
-        let wordlist = WordList::load(helper.wordlist_path).map_err(serde::de::Error::custom)?;
+        let wordlist = WordList::load(helper.wordlist_path).map_err(custom)?;
+        if let Some(expected) = helper.wordlist_id
+            && expected != wordlist.wordlist_id()
+        {
+            return Err(serde::de::Error::custom(format!(
+                "{} holds wordlist {}, but the space was written for wordlist {expected}",
+                wordlist.basedir().display(),
+                wordlist.wordlist_id()
+            )));
+        }
         match helper.indices {
             None => Ok(WordListSpace::new(wordlist)),
-            Some(ranges) => {
-                WordListSpace::from_ranges(wordlist, &ranges).map_err(serde::de::Error::custom)
-            }
+            Some(ranges) => WordListSpace::from_ranges(wordlist, &ranges).map_err(custom),
         }
     }
 }
@@ -121,6 +145,33 @@ impl WordListSpace {
         self.indices.contains(index)
     }
 
+    /// Stream the words of this space in index order.
+    ///
+    /// Unlike [`iter`](CandidateSpace::iter), this reports errors: call
+    /// [`WordListRangeIter::finish`] after iterating to find out whether the
+    /// stream was complete.
+    pub fn stream(&self) -> anyhow::Result<WordListRangeIter> {
+        self.stream_indices(&self.indices.ranges())
+    }
+
+    /// Stream the words at the given ascending, inclusive index ranges.
+    fn stream_indices(&self, ranges: &[(u32, u32)]) -> anyhow::Result<WordListRangeIter> {
+        let ranges = ranges
+            .iter()
+            .map(|&(start, end)| start as usize..end as usize + 1)
+            .collect();
+        self.wordlist.stream_ranges(ranges)
+    }
+
+    /// Whether the space contains the given word.
+    ///
+    /// Unlike [`contains`](CandidateSpace::contains), this returns an error if
+    /// the wordlist cannot be read, instead of `false`.
+    pub fn try_contains(&self, candidate: &[u8]) -> anyhow::Result<bool> {
+        let index = self.wordlist.try_find(candidate)?;
+        Ok(index.is_some_and(|index| self.indices.contains(index)))
+    }
+
     /// Convert this entire space into an [`InlineWordListSpace`], materialising
     /// all referenced words.
     ///
@@ -148,14 +199,10 @@ impl WordListSpace {
 
     /// Read the words at `indices`, in index order.
     fn read_words(&self, indices: &IndexSet) -> anyhow::Result<Vec<PasswordCandidate>> {
+        let mut stream = self.stream_indices(&indices.ranges())?;
         let mut words = Vec::with_capacity(usize::try_from(indices.len()).unwrap_or(0));
-        for (start, end) in indices.ranges() {
-            let mut iter = self
-                .wordlist
-                .stream_candidates(start as usize..end as usize + 1)?;
-            words.extend(iter.by_ref());
-            iter.finish()?;
-        }
+        words.extend(stream.by_ref());
+        stream.finish()?;
         Ok(words)
     }
 
@@ -178,42 +225,33 @@ impl WordListSpace {
 
 impl CandidateSpace for WordListSpace {
     fn iter(&self) -> Box<dyn Iterator<Item = PasswordCandidate> + '_> {
-        // Stream each contiguous index range from the wordlist without
-        // materialising the whole range.
-        let ranges = self.indices.ranges();
-        Box::new(ranges.into_iter().flat_map(move |(start, end)| {
-            self.wordlist
-                .stream_candidates(start as usize..end as usize + 1)
-                .into_iter()
-                .flatten()
-        }))
+        // A stream that fails ends for good, so no words are skipped.
+        Box::new(self.stream().into_iter().flatten())
     }
 
     fn get_range(&self, range: std::ops::Range<usize>) -> Option<Vec<PasswordCandidate>> {
         if range.start >= range.end {
             return Some(Vec::new());
         }
-        let mut result = Vec::new();
+        // Translate positions in the space into wordlist indices.
+        let mut selected = Vec::new();
         let mut position = 0usize;
         for (start, end) in self.indices.ranges() {
             let len = (end - start) as usize + 1;
-            if position + len <= range.start {
-                position += len;
-                continue;
-            }
             if position >= range.end {
                 break;
             }
             let from = range.start.max(position) - position;
             let to = range.end.min(position + len) - position;
-            let words = self
-                .wordlist
-                .load_candidates(start as usize + from..start as usize + to)
-                .ok()?;
-            result.extend(words);
+            if from < to {
+                selected.push((start + from as u32, start + (to - 1) as u32));
+            }
             position += len;
         }
-        Some(result)
+        let mut stream = self.stream_indices(&selected).ok()?;
+        let words = stream.by_ref().collect();
+        stream.finish().ok()?;
+        Some(words)
     }
 
     fn len(&self) -> Decimal {
@@ -229,9 +267,7 @@ impl CandidateSpace for WordListSpace {
     }
 
     fn contains(&self, candidate: &PasswordCandidate) -> bool {
-        self.wordlist
-            .find(candidate)
-            .is_some_and(|index| self.indices.contains(index))
+        self.try_contains(candidate).unwrap_or(false)
     }
 
     fn to_concrete(&self) -> ConcreteSpace {
@@ -480,5 +516,97 @@ mod test {
         assert_eq!(back.len(), Decimal::from(3));
         let json2 = serde_json::to_string(&back).unwrap();
         assert_eq!(json, json2);
+    }
+
+    /// Words w0..w9 with an index entry for every second word; the entries
+    /// after the first are gone.
+    fn _space_with_cut_index(ranges: &[(u32, u32)]) -> (tempfile::TempDir, WordListSpace) {
+        let (dir, space) = _test_space(10);
+        std::fs::write(dir.path().join("word_index-2.bin"), [0u8; 8]).unwrap();
+        let space = WordListSpace::from_ranges(space.wordlist().clone(), ranges).unwrap();
+        (dir, space)
+    }
+
+    #[test]
+    fn test_iter_ends_at_the_first_error() {
+        // w3 needs the second index entry, which cannot be read
+        let (_dir, space) = _space_with_cut_index(&[(0, 0), (3, 3), (6, 7)]);
+        assert_eq!(space.iter().collect::<Vec<_>>(), vec![b"w0".to_vec()]);
+        let mut stream = space.stream().unwrap();
+        assert_eq!(stream.by_ref().count(), 1);
+        assert!(stream.next().is_none());
+        assert!(stream.finish().is_err());
+        assert!(space.get_range(0..4).is_none());
+        assert_eq!(space.get_range(0..1).unwrap(), vec![b"w0".to_vec()]);
+        assert!(space.into_inline().is_err());
+    }
+
+    #[test]
+    fn test_get_range_matches_iter() {
+        let (_dir, space) = _test_space(40);
+        let sub = WordListSpace::from_ranges(
+            space.wordlist().clone(),
+            &[(1, 2), (4, 4), (9, 20), (39, 39)],
+        )
+        .unwrap();
+        let all: Vec<_> = sub.iter().collect();
+        assert_eq!(all.len(), 16);
+        for start in 0..18 {
+            for end in 0..20 {
+                let expected = all.get(start..end.min(16)).unwrap_or_default();
+                assert_eq!(sub.get_range(start..end).unwrap(), expected);
+            }
+        }
+    }
+
+    #[test]
+    fn test_try_contains_reports_errors() {
+        let (dir, space) = _test_space(5);
+        let sub = WordListSpace::from_ranges(space.wordlist().clone(), &[(1, 2)]).unwrap();
+        assert!(sub.try_contains(b"w1").unwrap());
+        assert!(!sub.try_contains(b"w3").unwrap());
+        std::fs::remove_file(dir.path().join("meta.json")).unwrap();
+        assert!(sub.try_contains(b"w1").is_err());
+        assert!(!sub.contains(&b"w1".to_vec()));
+    }
+
+    #[test]
+    fn test_serde_rejects_another_wordlist() {
+        let (dir, space) = _test_space(3);
+        let sub = WordListSpace::from_ranges(space.wordlist().clone(), &[(0, 1)]).unwrap();
+        for saved in [&space, &sub] {
+            let json = serde_json::to_string(saved).unwrap();
+            assert!(json.contains(&space.wordlist_id().to_string()), "{json}");
+            assert!(serde_json::from_str::<WordListSpace>(&json).is_ok());
+
+            let path = dir.path().to_path_buf();
+            WordList::import_from_reader(&b"xray\nyankee\nzulu\n"[..], path.clone(), None).unwrap();
+            let err = serde_json::from_str::<WordListSpace>(&json).unwrap_err();
+            assert!(err.to_string().contains("written for wordlist"), "{err}");
+
+            // without an id any list is accepted
+            let mut value: serde_json::Value = serde_json::from_str(&json).unwrap();
+            value.as_object_mut().unwrap().remove("wordlist_id");
+            assert!(serde_json::from_value::<WordListSpace>(value).is_ok());
+            WordList::import_from_reader(&b"w0\nw1\nw2\n"[..], path, None).unwrap();
+        }
+    }
+
+    #[test]
+    fn test_serde_rejects_misspelt_and_null_fields() {
+        let (dir, _space) = _test_space(3);
+        let path = dir.path().to_str().unwrap();
+        let load = |extra: &str| {
+            let json = format!(r#"{{"type":"wordlist","wordlist_path":{path:?}{extra}}}"#);
+            serde_json::from_str::<ConcreteSpace>(&json)
+        };
+        assert_eq!(load("").unwrap().len(), Decimal::from(3));
+        assert_eq!(
+            load(r#","indices":[[0,0]]"#).unwrap().len(),
+            Decimal::from(1)
+        );
+        assert!(load(r#","index":[[0,0]]"#).is_err());
+        assert!(load(r#","indices":null"#).is_err());
+        assert!(load(r#","wordlist_id":null"#).is_err());
     }
 }

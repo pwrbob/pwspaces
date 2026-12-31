@@ -211,8 +211,13 @@ needs the same memory and time as that sort: it is free of disk writes, not
 cheap.
 
 `WordList::len()` is the number of unique words (`size` in `meta.json`).
-`WordList::load` validates metadata and file lengths cheaply; a full hash check
-is a separate, explicit `verify_hash()`.
+`WordList::load` validates metadata and file lengths cheaply. `verify_hash()`
+reads `list.txt` and the index files completely and compares them with the
+hashes in `meta.json`. Lists imported before the index files had hashes need a
+re-import for that part.
+
+A `WordList` belongs to the list it was loaded from. If another list is imported
+into its directory, its operations return errors until it is loaded again.
 
 ### Identity, de-duplication and hashes
 
@@ -221,17 +226,22 @@ is a separate, explicit `verify_hash()`.
 - `list_hash`: SHA-256 over the canonical de-duplicated content (each word plus
   one newline), so a trailing-newline difference does not change identity;
 - `source_hash`: SHA-256 of the raw input bytes before de-duplication;
-- `removed_duplicates`: how many entries were dropped.
+- `removed_duplicates`: how many entries were dropped;
+- `index_hashes`: SHA-256 of each index file.
 
-`wordlist_id()` is derived from `list_hash` (first 16 bytes as a UUID), so the
-same content always has the same identity: there is no separate random UUID to
-drift from the content.
+`wordlist_id()` is derived from `list_hash`: the first 16 bytes as a version 8
+UUID, which means that the UUID's version and variant bits replace six bits of
+the hash. The same content always has the same identity: there is no separate
+random UUID to drift from the content.
 
 ### Lookup
 
 - `find(word) -> Option<u32>` uses the sorted index: binary search over
   checkpoint blocks, then at most 128 sequential entries. A linear scan is the
   fallback for lists without sorted files.
+- `try_find(word)` does the same but returns an error if the files cannot be
+  read, which `find` reports as `None`. `try_get` and `get` differ in the same
+  way.
 - `stream_sorted()` yields `(word, original index)` in byte order.
 - `sorted_reader()` is the reusable handle for many lookups (offsets loaded
   once).
@@ -239,12 +249,15 @@ drift from the content.
 
 ### Bloom filter
 
-`bloom()` lazily builds and persists `bloom.bin` (FNV-1a, 0.1% false-positive
-target, magic/version header carrying the list's content hash, atomic rename).
-A filter built for other content is never reused, and import removes any
-existing filter. It is a prefilter only: positives
-are confirmed by the sorted index. Loading a wordlist starts the build in a
-background thread when no filter exists, so first use is usually free.
+`bloom()` builds `bloom.bin` on first use and loads it afterwards (FNV-1a, 0.1%
+false-positive target, header with version and the list's content hash,
+checksum, atomic rename). A filter built for other content or damaged on disk is
+never used, and import removes any existing filter. If the filter cannot be
+saved, for example in a read-only directory, it is built in memory each time. It
+is a prefilter only: positives are confirmed by the sorted index.
+
+`spawn_bloom_build()` builds it ahead of time in a background thread. Nothing
+does that automatically.
 
 ## `WordListSpace`
 
@@ -289,15 +302,22 @@ let rest = WordListSpace::from_indices(wl, removed)?;
 - The space references the wordlist by path; words stay on disk.
 - `get_range` maps positions through the index ranges, so a subset space
   returns its own words, not raw wordlist positions.
-- `iter` streams each contiguous range.
+- `iter` streams the selected words and ends early if the list cannot be read;
+  `stream()` does the same and its `finish()` returns the error.
+- `contains` is `false` if the list cannot be read; `try_contains` returns the
+  error.
 - `into_inline()` / `split_off_inline()` materialise words into an
   `InlineWordListSpace`.
 
 JSON omits `indices` when the space covers the whole wordlist:
 
 ```json
-{"type":"wordlist","wordlist_path":"/data/wordlists/rockyou","indices":[[0,9]]}
+{"type":"wordlist","wordlist_path":"/data/wordlists/rockyou","wordlist_id":"5b1f…","indices":[[0,9]]}
 ```
+
+`wordlist_id` is always written. Loading fails if the list at the path has
+another id, because the indices would then select other words. In hand-written
+JSON it can be left out. Unknown fields are errors.
 
 ## `InlineWordListSpace`
 
@@ -374,7 +394,8 @@ empties the space.
 - Multi-space (concatenation of spaces) and hybrid attack representations.
 - External-sort wordlist import for very large lists on small machines.
 - Index and bloom files are caches; a bloom filter can be deleted safely and
-  is rebuilt, while deleting index files requires re-importing the list.
+  is rebuilt on its next use, while deleting index files requires re-importing
+  the list.
 
 ## Building and testing
 

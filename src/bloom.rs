@@ -11,15 +11,22 @@
 //! derive the bit positions.
 //!
 //! The offset bases and the double-hashing scheme are part of the persisted
-//! format; changing them invalidates existing `bloom.bin` files (which are
-//! caches and are rebuilt automatically).
+//! format, but an existing `bloom.bin` does not show which ones it was built
+//! with. Whoever changes them must raise `VERSION`: files of other versions
+//! are rebuilt, while a filter read with the wrong hashes would deny words that
+//! are in the list.
+
+use sha2::{Digest, Sha256};
 
 /// File magic: "MHHF".
 const MAGIC: u32 = 0x4D48_4846;
-/// Version 2 added the wordlist's content hash to the header.
-const VERSION: u32 = 2;
+/// Version 2 added the wordlist's content hash to the header, version 3 the
+/// checksum at the end.
+const VERSION: u32 = 3;
 /// Header: magic, version, word count, bit count, hash count, list hash.
 const HEADER_LEN: usize = 4 + 4 + 8 + 8 + 4 + 32;
+/// SHA-256 of everything before it, at the end of the file.
+const CHECKSUM_LEN: usize = 32;
 /// Target false-positive rate: 0.1%.
 const FPR_PER_MILLE: u64 = 1;
 const MIN_BITS: u64 = 64;
@@ -64,6 +71,10 @@ impl Bloom {
         } else {
             MIN_BITS
         };
+        // FNV hashes with different offset bases can agree in their low bits,
+        // as these two do in the lowest four. Reduced modulo an even number the
+        // probes of a word would then share those bits and cluster.
+        let m = m | 1;
         let k = ((m as f64 / n.max(1) as f64) * ln2).round();
         let k = if k.is_finite() && k >= 1.0 {
             k as u32
@@ -109,7 +120,7 @@ impl Bloom {
     /// `list_hash` identifies the content the filter was built from, so a
     /// filter left over from different content is never reused.
     pub(crate) fn encode(&self, num_words: u64, list_hash: &[u8; 32]) -> Vec<u8> {
-        let mut out = Vec::with_capacity(HEADER_LEN + self.bits.len() * 8);
+        let mut out = Vec::with_capacity(HEADER_LEN + self.bits.len() * 8 + CHECKSUM_LEN);
         out.extend_from_slice(&MAGIC.to_be_bytes());
         out.extend_from_slice(&VERSION.to_be_bytes());
         out.extend_from_slice(&num_words.to_be_bytes());
@@ -119,17 +130,20 @@ impl Bloom {
         for word in &self.bits {
             out.extend_from_slice(&word.to_be_bytes());
         }
+        let checksum = Sha256::digest(&out);
+        out.extend_from_slice(&checksum);
         out
     }
 
-    /// Decode a serialized filter. Returns `None` unless the header matches and
-    /// the filter was built for `expected_words` words with content hash
+    /// Decode a serialized filter. Returns `None` unless the checksum and the
+    /// header match and the filter was built for `expected_words` words with content hash
     /// `expected_hash`.
     pub(crate) fn decode(
         data: &[u8],
         expected_words: u64,
         expected_hash: &[u8; 32],
     ) -> Option<Bloom> {
+        let (data, checksum) = data.split_last_chunk::<CHECKSUM_LEN>()?;
         if data.len() < HEADER_LEN {
             return None;
         }
@@ -150,7 +164,10 @@ impl Bloom {
             return None;
         }
         let words = num_bits.div_ceil(64);
-        if data.len() as u64 != HEADER_LEN as u64 + words * 8 {
+        if (data.len() - HEADER_LEN) as u64 / 8 != words {
+            return None;
+        }
+        if Sha256::digest(data).as_slice() != checksum {
             return None;
         }
         let (chunks, rest) = data[HEADER_LEN..].as_chunks::<8>();
@@ -245,6 +262,39 @@ mod test {
 
         assert!(Bloom::decode(b"", 1, &HASH).is_none());
         assert!(Bloom::decode(&[0u8; HEADER_LEN], 1, &HASH).is_none());
+    }
+
+    #[test]
+    fn test_decode_rejects_damaged_bits() {
+        let bloom = build(&[b"one", b"two"]);
+        let good = bloom.encode(2, &HASH);
+        for i in 0..good.len() {
+            let mut data = good.clone();
+            data[i] ^= 1;
+            assert!(Bloom::decode(&data, 2, &HASH).is_none(), "byte {i}");
+        }
+    }
+
+    /// If this fails, the persisted format changed: raise `VERSION`.
+    #[test]
+    fn test_hash_scheme_matches_version() {
+        assert_eq!(VERSION, 3);
+        let probes: Vec<usize> = positions(b"letmein", 1_000_003, 4).collect();
+        assert_eq!(probes, [720134, 445297, 521147, 246310]);
+    }
+
+    #[test]
+    fn test_false_positive_rate() {
+        // 10,000 words need an even number of bits before rounding
+        let words: Vec<Vec<u8>> = (0..10_000)
+            .map(|i| format!("word{i}").into_bytes())
+            .collect();
+        let refs: Vec<&[u8]> = words.iter().map(|w| w.as_slice()).collect();
+        let bloom = build(&refs);
+        let hits = (0..100_000)
+            .filter(|i| bloom.contains(format!("other{i}").as_bytes()))
+            .count();
+        assert!(hits < 300, "{hits} false positives in 100,000");
     }
 
     #[test]
