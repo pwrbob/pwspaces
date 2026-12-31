@@ -25,6 +25,12 @@
 //! Containment and disjointness between the base and a coverage are discovered
 //! as a byproduct and reported in [`DifferenceStats::facts`]; callers decide
 //! whether to persist them.
+//!
+//! For a wordlist base, [`DifferenceStats::kept_ranges`] gives the kept
+//! positions as inclusive index ranges, so the result can be used as a
+//! [`WordListSpace::from_ranges`] view instead of materialising the words.
+//! [`DifferenceStats::coverage`] reports, per coverage, how many base
+//! candidates it matched.
 
 use crate::bloom::Bloom;
 use crate::space::{CartesianSet, CharSet};
@@ -71,6 +77,35 @@ pub struct DifferenceStats {
     pub skipped: Vec<usize>,
     /// Containment/disjointness facts discovered as a byproduct.
     pub facts: Vec<Fact>,
+    /// The kept positions of a wordlist base, as inclusive `(start, end)`
+    /// ranges of original wordlist indices: ascending, non-overlapping and
+    /// coalesced (adjacent kept indices form one range). They lie inside the
+    /// base's own ranges, so `WordListSpace::from_ranges(base_wordlist,
+    /// &kept_ranges)` iterates exactly what the sink received, in the same
+    /// order, and the range lengths sum to `kept_count`.
+    ///
+    /// `Some(vec![])` when nothing is kept; `None` for cartesian and inline
+    /// bases, which have no wordlist positions.
+    pub kept_ranges: Option<Vec<(u32, u32)>>,
+    /// Per-coverage statistics, parallel to the `coverages` argument (same
+    /// length, same order).
+    pub coverage: Vec<CoverageStats>,
+}
+
+/// Statistics for one coverage of a [`difference`] call.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CoverageStats {
+    /// Number of base candidates this coverage matches, i.e. `|base ∩ coverage|`.
+    ///
+    /// A candidate matched by several coverages counts once for each of them,
+    /// so the sum over all coverages can exceed `base_count - kept_count`.
+    /// The count is exact for every applied coverage, including base members
+    /// that were removed structurally without being enumerated. A skipped
+    /// coverage (see [`DifferenceStats::skipped`]) reports zero.
+    ///
+    /// A `Decimal` like `base_count`, because a cartesian coverage of a
+    /// cartesian base can match more candidates than fit in a `u64`.
+    pub removed_from_base: Decimal,
 }
 
 /// Subtract `coverages` from `base`, passing every kept candidate to `sink`.
@@ -189,6 +224,8 @@ fn wordlist_difference(
         kept_count: Decimal::ZERO,
         skipped: Vec::new(),
         facts: Vec::new(),
+        kept_ranges: None,
+        coverage: Vec::new(),
     };
 
     let Some(sorted) = base.wordlist().stream_sorted()? else {
@@ -314,8 +351,24 @@ fn wordlist_difference(
         }
     }
 
-    // Emit kept words in original file order, restricted to the base ranges.
+    let mut removed = vec![0u64; coverages.len()];
+    for cov in &merge_covs {
+        removed[cov.idx] = cov.base_hits;
+    }
+    for pc in &pred_covs {
+        removed[pc.idx] = pc.base_hits;
+    }
+    stats.coverage = removed
+        .into_iter()
+        .map(|n| CoverageStats {
+            removed_from_base: Decimal::from(n),
+        })
+        .collect();
+
+    // Emit kept words in original file order, restricted to the base ranges,
+    // and coalesce their indices into ranges on the way.
     let mut kept_count: u64 = 0;
+    let mut kept_ranges: Vec<(u32, u32)> = Vec::new();
     for (start, end) in base.index_ranges() {
         let mut stream = base
             .wordlist()
@@ -324,11 +377,16 @@ fn wordlist_difference(
             if kept.get(idx) {
                 sink(&word)?;
                 kept_count += 1;
+                match kept_ranges.last_mut() {
+                    Some((_, last)) if *last + 1 == idx => *last = idx,
+                    _ => kept_ranges.push((idx, idx)),
+                }
             }
         }
         stream.finish()?;
     }
     stats.kept_count = Decimal::from(kept_count);
+    stats.kept_ranges = Some(kept_ranges);
     Ok(stats)
 }
 
@@ -364,6 +422,47 @@ fn set_subset(a: &CartesianSet, b: &CartesianSet) -> bool {
             .iter()
             .zip(b.charsets())
             .all(|(x, y)| charset_subset(x, y))
+}
+
+/// `|a ∩ b|` for two unions of pairwise disjoint products, computed per pair
+/// of members as the product of the per-dimension charset intersections.
+fn cartesian_overlap(a: &[&CartesianSet], b: &[CartesianSet]) -> Decimal {
+    let mut total = Decimal::ZERO;
+    for x in a {
+        for y in b.iter().filter(|y| y.len() == x.len()) {
+            total += x
+                .charsets()
+                .iter()
+                .zip(y.charsets())
+                .map(|(p, q)| {
+                    Decimal::from(p.get_alph_bytes().iter().filter(|c| q.contains(c)).count())
+                })
+                .product::<Decimal>();
+        }
+    }
+    total
+}
+
+/// How many words of a wordlist or inline coverage lie in `members`. The
+/// words are distinct and the members pairwise disjoint, so this is the size
+/// of the intersection.
+fn count_words_in(cov: &ConcreteSpace, members: &[&CartesianSet]) -> anyhow::Result<u64> {
+    let inside = |word: &[u8]| members.iter().any(|m| m.contains_candidate(word));
+    Ok(match cov {
+        ConcreteSpace::InlineWordlist(iws) => iws.iter().filter(|w| inside(w)).count() as u64,
+        ConcreteSpace::Wordlist(ws) => {
+            let mut n = 0u64;
+            for (start, end) in ws.index_ranges() {
+                let mut stream = ws
+                    .wordlist()
+                    .stream_candidates(start as usize..end as usize + 1)?;
+                n += stream.by_ref().filter(|w| inside(w)).count() as u64;
+                stream.finish()?;
+            }
+            n
+        }
+        ConcreteSpace::Cartesian(_) => unreachable!("cartesian coverages are counted structurally"),
+    })
 }
 
 fn set_disjoint(a: &CartesianSet, b: &CartesianSet) -> bool {
@@ -413,6 +512,8 @@ fn enumerated_difference(
         kept_count: Decimal::ZERO,
         skipped: Vec::new(),
         facts: Vec::new(),
+        kept_ranges: None,
+        coverage: Vec::new(),
     };
 
     // Structural analysis against cartesian bases lets us skip whole members
@@ -423,6 +524,8 @@ fn enumerated_difference(
     };
     let mut set_skipped = vec![false; base_sets.len()];
     let mut fully_enumerated = true;
+    // Every base member is removed structurally; nothing is enumerated.
+    let mut all_removed = false;
 
     let mut pred_covs: Vec<(usize, PredFn<'_>, u64)> = Vec::new();
     let mut oracle_covs: Vec<OracleCov> = Vec::new();
@@ -439,14 +542,14 @@ fn enumerated_difference(
                 {
                     // Nothing is kept, so the result is exact whatever
                     // earlier coverages could not be applied.
-                    stats.kept_count = Decimal::ZERO;
                     stats.skipped.clear();
                     stats.facts.push(Fact {
                         left: FactSide::Coverage(i),
                         right: FactSide::Base,
                         relation: FactRelation::Contains,
                     });
-                    return Ok(stats);
+                    all_removed = true;
+                    break;
                 }
                 for (j, skipped) in set_skipped.iter_mut().enumerate() {
                     if cov_sets.iter().any(|c| set_subset(base_sets[j], c)) {
@@ -454,9 +557,9 @@ fn enumerated_difference(
                     }
                 }
                 if set_skipped.iter().all(|s| *s) {
-                    stats.kept_count = Decimal::ZERO;
                     stats.skipped.clear();
-                    return Ok(stats);
+                    all_removed = true;
+                    break;
                 }
                 if set_skipped.iter().any(|s| *s) {
                     fully_enumerated = false;
@@ -505,9 +608,15 @@ fn enumerated_difference(
         }
     }
 
+    if all_removed {
+        set_skipped.fill(true);
+        fully_enumerated = false;
+    }
+
     let mut kept_count: u64 = 0;
     let mut visited: u64 = 0;
     match base {
+        ConcreteSpace::Cartesian(_) if all_removed => {}
         ConcreteSpace::Cartesian(cs) => {
             for (j, set) in cs.sets().iter().enumerate() {
                 if set_skipped[j] {
@@ -541,6 +650,14 @@ fn enumerated_difference(
     }
 
     stats.kept_count = Decimal::from(kept_count);
+    stats.coverage = enumerated_coverage_stats(
+        coverages,
+        &base_sets,
+        &set_skipped,
+        &stats.skipped,
+        &pred_covs,
+        &oracle_covs,
+    )?;
 
     if fully_enumerated && visited > 0 {
         for (idx, _, hits) in &pred_covs {
@@ -576,6 +693,56 @@ fn enumerated_difference(
     }
 
     Ok(stats)
+}
+
+/// Per-coverage match counts for an enumerated base.
+///
+/// Cartesian coverages of a cartesian base are counted structurally, which is
+/// exact and covers members that were never enumerated. Other coverages count
+/// their hits among the enumerated candidates, plus their words inside base
+/// members that were removed structurally (read once from the coverage, so
+/// the cost is bounded by the coverage's size, never the base's).
+fn enumerated_coverage_stats(
+    coverages: &[ConcreteSpace],
+    base_sets: &[&CartesianSet],
+    set_skipped: &[bool],
+    skipped_covs: &[usize],
+    pred_covs: &[(usize, PredFn<'_>, u64)],
+    oracle_covs: &[OracleCov<'_>],
+) -> anyhow::Result<Vec<CoverageStats>> {
+    let removed_sets: Vec<&CartesianSet> = base_sets
+        .iter()
+        .zip(set_skipped)
+        .filter(|(_, skipped)| **skipped)
+        .map(|(set, _)| *set)
+        .collect();
+    let mut out = Vec::with_capacity(coverages.len());
+    for (i, cov) in coverages.iter().enumerate() {
+        let removed = match cov {
+            _ if skipped_covs.contains(&i) => Decimal::ZERO,
+            ConcreteSpace::Cartesian(cs) if !base_sets.is_empty() => {
+                cartesian_overlap(base_sets, cs.sets())
+            }
+            _ => {
+                let enumerated = pred_covs
+                    .iter()
+                    .find(|(idx, _, _)| *idx == i)
+                    .map(|(_, _, hits)| *hits)
+                    .or_else(|| oracle_covs.iter().find(|c| c.idx == i).map(|c| c.hits))
+                    .unwrap_or(0);
+                let structural = if removed_sets.is_empty() {
+                    0
+                } else {
+                    count_words_in(cov, &removed_sets)?
+                };
+                Decimal::from(enumerated + structural)
+            }
+        };
+        out.push(CoverageStats {
+            removed_from_base: removed,
+        });
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -1111,5 +1278,250 @@ d",
         assert!(out.is_empty());
         assert_eq!(stats.base_count, Decimal::ZERO);
         assert!(stats.facts.is_empty());
+        assert_eq!(stats.kept_ranges, Some(vec![]));
+    }
+
+    fn removed(stats: &DifferenceStats) -> Vec<Decimal> {
+        stats.coverage.iter().map(|c| c.removed_from_base).collect()
+    }
+
+    fn dec(values: &[u64]) -> Vec<Decimal> {
+        values.iter().map(|&v| Decimal::from(v)).collect()
+    }
+
+    /// The kept ranges as a view iterate exactly the sink output, and their
+    /// lengths sum to `kept_count`.
+    fn assert_view_matches(
+        wl: &crate::wordlist::WordList,
+        out: &[PasswordCandidate],
+        stats: &DifferenceStats,
+    ) {
+        let ranges = stats.kept_ranges.as_ref().expect("wordlist base");
+        let view = WordListSpace::from_ranges(wl.clone(), ranges).unwrap();
+        let viewed: Vec<PasswordCandidate> = view.iter().collect();
+        assert_eq!(viewed, out);
+        let total: u64 = ranges.iter().map(|(s, e)| (e - s + 1) as u64).sum();
+        assert_eq!(Decimal::from(total), stats.kept_count);
+        assert!(ranges.windows(2).all(|w| w[0].1 + 1 < w[1].0));
+    }
+
+    #[test]
+    fn test_kept_ranges_view_matches_sink_output() {
+        let (_dir, wl) = import(b"a\nb\nc\nd\ne\nf\ng");
+        let base = ConcreteSpace::Wordlist(full(&wl));
+        let covs = [inline(&[b"c", b"zz"]), inline(&[b"f"])];
+        let (out, stats) = run(&base, &covs).unwrap();
+        assert_eq!(
+            out,
+            vec![
+                b"a".to_vec(),
+                b"b".to_vec(),
+                b"d".to_vec(),
+                b"e".to_vec(),
+                b"g".to_vec()
+            ]
+        );
+        assert_eq!(stats.kept_ranges, Some(vec![(0, 1), (3, 4), (6, 6)]));
+        assert_view_matches(&wl, &out, &stats);
+    }
+
+    #[test]
+    fn test_kept_ranges_alternating_and_prefix() {
+        let (_dir, wl) = import(b"a\nb\nc\nd\ne\nf");
+        let base = ConcreteSpace::Wordlist(full(&wl));
+
+        // Every other word dropped: one single-index range per kept word.
+        let (out, stats) = run(&base, &[inline(&[b"b", b"d", b"f"])]).unwrap();
+        assert_eq!(stats.kept_ranges, Some(vec![(0, 0), (2, 2), (4, 4)]));
+        assert_view_matches(&wl, &out, &stats);
+
+        // A contiguous kept prefix is one range.
+        let (out, stats) = run(&base, &[inline(&[b"e", b"f"])]).unwrap();
+        assert_eq!(stats.kept_ranges, Some(vec![(0, 3)]));
+        assert_view_matches(&wl, &out, &stats);
+
+        // No coverage: the whole list.
+        let (out, stats) = run(&base, &[]).unwrap();
+        assert_eq!(stats.kept_ranges, Some(vec![(0, 5)]));
+        assert_view_matches(&wl, &out, &stats);
+    }
+
+    #[test]
+    fn test_kept_ranges_stay_inside_subset_base() {
+        let (_dir, wl) = import(b"a\nb\nc\nd\ne\nf\ng\nh");
+        // Base: a,b | d,e | g,h (c and f are not part of the base).
+        let base = ConcreteSpace::Wordlist(subset(&wl, &[(0, 1), (3, 4), (6, 7)]));
+        let (out, stats) = run(&base, &[inline(&[b"h"])]).unwrap();
+        assert_eq!(
+            out,
+            vec![
+                b"a".to_vec(),
+                b"b".to_vec(),
+                b"d".to_vec(),
+                b"e".to_vec(),
+                b"g".to_vec()
+            ]
+        );
+        // The gaps at c and f are not bridged.
+        assert_eq!(stats.kept_ranges, Some(vec![(0, 1), (3, 4), (6, 6)]));
+        assert_view_matches(&wl, &out, &stats);
+
+        // A coverage that also lists words outside the base does not matter.
+        let (out, stats) = run(&base, &[inline(&[b"c", b"f", b"a"])]).unwrap();
+        assert_eq!(stats.kept_ranges, Some(vec![(1, 1), (3, 4), (6, 7)]));
+        assert_eq!(removed(&stats), dec(&[1]));
+        assert_view_matches(&wl, &out, &stats);
+    }
+
+    #[test]
+    fn test_kept_ranges_nothing_kept_and_not_applicable() {
+        let (_dir, wl) = import(b"a\nb");
+        let base = ConcreteSpace::Wordlist(full(&wl));
+        let (out, stats) = run(&base, &[inline(&[b"a", b"b"])]).unwrap();
+        assert!(out.is_empty());
+        assert_eq!(stats.kept_ranges, Some(vec![]));
+
+        let (_, stats) = run(&inline(&[b"a"]), &[]).unwrap();
+        assert_eq!(stats.kept_ranges, None);
+        let (_, stats) = run(&cartesian(&[CharSet::Digits]), &[]).unwrap();
+        assert_eq!(stats.kept_ranges, None);
+        // Also on the structural early exit.
+        let (_, stats) = run(
+            &cartesian(&[CharSet::Digits]),
+            &[cartesian(&[CharSet::Digits])],
+        )
+        .unwrap();
+        assert_eq!(stats.kept_ranges, None);
+    }
+
+    #[test]
+    fn test_coverage_counts_on_wordlist_base() {
+        let (_dir, wl) = import(b"a\nb\nc\nd\nab");
+        let (_dir2, wl2) = import(b"a\nb\nx");
+        let (_dir3, skipped) = handmade(b"c\n");
+        let base = ConcreteSpace::Wordlist(full(&wl));
+        let covs = [
+            ConcreteSpace::Wordlist(full(&wl2)),     // a, b
+            inline(&[b"b", b"c", b"y"]),             // b, c
+            cartesian(&[CharSet::custom_str("ab")]), // a, b
+            ConcreteSpace::Wordlist(full(&skipped)), // skipped
+            inline(&[b"q"]),                         // nothing
+        ];
+        let (out, stats) = run(&base, &covs).unwrap();
+        assert_eq!(out, vec![b"d".to_vec(), b"ab".to_vec()]);
+        assert_eq!(stats.skipped, vec![3]);
+        assert_eq!(removed(&stats), dec(&[2, 2, 2, 0, 0]));
+        // Overlapping coverages are counted once each.
+        let sum: Decimal = removed(&stats).into_iter().sum();
+        assert!(sum > stats.base_count - stats.kept_count);
+        assert_view_matches(&wl, &out, &stats);
+    }
+
+    #[test]
+    fn test_coverage_counts_on_inline_base() {
+        let (_dir, wl) = import(b"b\nc");
+        let base = inline(&[b"a", b"b", b"c", b"d"]);
+        let covs = [
+            ConcreteSpace::Wordlist(full(&wl)),
+            inline(&[b"c", b"d"]),
+            cartesian(&[CharSet::custom_str("xyz")]),
+        ];
+        let (out, stats) = run(&base, &covs).unwrap();
+        assert_eq!(out, vec![b"a".to_vec()]);
+        assert_eq!(removed(&stats), dec(&[2, 2, 0]));
+    }
+
+    #[test]
+    fn test_coverage_counts_on_cartesian_base() {
+        // Base: ?d?d (100) plus ?l?d (260).
+        let base = ConcreteSpace::Cartesian(
+            CartesianSpace::from_sets(&[
+                CartesianSet::from(&[CharSet::Digits, CharSet::Digits]),
+                CartesianSet::from(&[CharSet::Lower, CharSet::Digits]),
+            ])
+            .unwrap(),
+        );
+        let (_dir, wl) = import(b"a1\nb2\n12\nZZ\nabc");
+        let covs = [
+            // 0x, 1x
+            cartesian(&[CharSet::custom_str("01"), CharSet::Digits]),
+            // 00, a0 (00 overlaps coverage 0)
+            cartesian(&[CharSet::custom_str("0a"), CharSet::custom_str("0")]),
+            // a1, b2, 12 (12 overlaps coverage 0)
+            ConcreteSpace::Wordlist(full(&wl)),
+            // 05, z9 (05 overlaps coverage 0)
+            inline(&[b"05", b"z9", b"!!"]),
+            // disjoint
+            cartesian(&[CharSet::Upper, CharSet::Upper]),
+        ];
+        let (out, stats) = run(&base, &covs).unwrap();
+        assert_eq!(removed(&stats), dec(&[20, 2, 3, 2, 0]));
+        // Distinct removals: 20 + a0 + a1 + b2 + z9.
+        assert_eq!(stats.kept_count, Decimal::from(360 - 24));
+        assert_eq!(Decimal::from(out.len()), stats.kept_count);
+    }
+
+    #[test]
+    fn test_coverage_counts_include_structurally_skipped_members() {
+        let base = ConcreteSpace::Cartesian(
+            CartesianSpace::from_sets(&[
+                CartesianSet::from(&[CharSet::Upper]),
+                CartesianSet::from(&[CharSet::Lower]),
+            ])
+            .unwrap(),
+        );
+        let (_dir, wl) = import(b"A\nB\nc\n1");
+        let covs = [
+            cartesian(&[CharSet::Upper]), // skips the Upper member: 26
+            ConcreteSpace::Wordlist(full(&wl)),
+            inline(&[b"Q", b"q", b"!"]),
+            // Overlaps the first coverage on the skipped member.
+            cartesian(&[CharSet::custom_str("ABCxyz")]),
+        ];
+        let (out, stats) = run(&base, &covs).unwrap();
+        assert_eq!(out.len(), 26 - 2 - 3);
+        // A, B and Q lie in the skipped member and still count.
+        assert_eq!(removed(&stats), dec(&[26, 3, 2, 6]));
+    }
+
+    #[test]
+    fn test_coverage_counts_on_structural_early_exit() {
+        let base = ConcreteSpace::Cartesian(
+            CartesianSpace::from_sets(&[
+                CartesianSet::from(&[CharSet::Upper]),
+                CartesianSet::from(&[CharSet::Lower]),
+            ])
+            .unwrap(),
+        );
+        let (_dir, wl) = import(b"A\nb\n12");
+        let (_dir2, unsorted) = handmade(b"C\nd\n");
+        // Every member removed by distinct coverages; nothing is enumerated.
+        let covs = [
+            ConcreteSpace::Wordlist(full(&wl)),
+            ConcreteSpace::Wordlist(full(&unsorted)),
+            cartesian(&[CharSet::Upper]),
+            cartesian(&[CharSet::Lower]),
+            inline(&[b"x", b"Y", b"zz"]),
+        ];
+        let (out, stats) = run(&base, &covs).unwrap();
+        assert!(out.is_empty());
+        assert!(stats.skipped.is_empty());
+        assert_eq!(removed(&stats), dec(&[2, 2, 26, 26, 2]));
+
+        // One coverage containing the whole base.
+        let covs = [inline(&[b"a"]), cartesian(&[CharSet::AllPrintable])];
+        let (out, stats) = run(&base, &covs).unwrap();
+        assert!(out.is_empty());
+        assert_eq!(removed(&stats), dec(&[1, 52]));
+    }
+
+    #[test]
+    fn test_coverage_counts_exceed_u64() {
+        // 95^12 > 2^64: counted structurally, never enumerated.
+        let base = cartesian(&vec![CharSet::AllPrintable; 12]);
+        let (out, stats) = run(&base, std::slice::from_ref(&base)).unwrap();
+        assert!(out.is_empty());
+        assert_eq!(stats.coverage[0].removed_from_base, stats.base_count);
+        assert!(stats.base_count > Decimal::from(u64::MAX));
     }
 }
