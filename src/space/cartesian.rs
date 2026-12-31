@@ -1,9 +1,11 @@
-use super::charset::CharSet;
+use super::charset::{ByteMask, CharSet};
 use crate::{CandidateSpace, ConcreteSpace, PasswordCandidate, split_size};
 use anyhow::anyhow;
 use itertools::Itertools;
 use rust_decimal::{Decimal, prelude::ToPrimitive};
 use serde::{Deserialize, Deserializer, Serialize, Serializer, de};
+use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::ops::Range;
 
 /// A set of password candidates formed by the Cartesian product of multiple [`CharSet`]s.
@@ -20,6 +22,13 @@ impl CartesianSet {
         self.0.len()
     }
 
+    /// Whether the set has no dimensions.
+    ///
+    /// This is about dimensions, like [`len`](CartesianSet::len), not about
+    /// candidates: a set without dimensions holds one candidate, the empty
+    /// string, while a set with an empty charset has dimensions but no
+    /// candidates. To find out whether there are candidates, compare
+    /// [`num_elements`](CartesianSet::num_elements) with zero.
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
     }
@@ -31,11 +40,32 @@ impl CartesianSet {
 
     /// Number of candidates in the product, as a decimal because it can exceed
     /// any integer width (for example 95^10).
+    ///
+    /// # Panics
+    ///
+    /// If the number exceeds [`Decimal::MAX`], about 7.9e28 (14 printable
+    /// characters are fine, 15 are not). The members of a [`CartesianSpace`]
+    /// never do. Use [`checked_num_elements`](CartesianSet::checked_num_elements)
+    /// for sets of unknown size.
     pub fn num_elements(&self) -> Decimal {
-        self.0
-            .iter()
-            .map(|cs| Decimal::from(cs.len() as u64))
-            .product()
+        self.checked_num_elements()
+            .expect("number of candidates exceeds Decimal::MAX")
+    }
+
+    /// Number of candidates in the product, or `None` if it exceeds
+    /// [`Decimal::MAX`].
+    pub fn checked_num_elements(&self) -> Option<Decimal> {
+        if self.0.iter().any(|cs| cs.is_empty()) {
+            return Some(Decimal::ZERO);
+        }
+        self.0.iter().try_fold(Decimal::ONE, |n, cs| {
+            n.checked_mul(Decimal::from(cs.len() as u64))
+        })
+    }
+
+    /// The bitset of every dimension.
+    fn masks(&self) -> Vec<ByteMask> {
+        self.0.iter().map(CharSet::mask).collect()
     }
 
     pub fn iter(&self) -> impl Iterator<Item = PasswordCandidate> {
@@ -93,18 +123,21 @@ impl CartesianSet {
                 continue;
             }
             let rest = total / Decimal::from(len as u64);
-            let k = (size / rest)
-                .ceil()
-                .to_u128()
-                .unwrap_or(u128::MAX)
-                .min(usize::MAX as u128) as usize;
+            // The smallest k with k * rest >= size. The products are exact, but
+            // the quotient is rounded for large sizes, so correct the estimate.
+            // It is below len because size < total.
+            let covers = |k: usize| Decimal::from(k as u64) * rest >= size;
+            let mut k = (size / rest).ceil().to_usize().unwrap_or(len).min(len);
+            while k > 1 && covers(k - 1) {
+                k -= 1;
+            }
+            while k < len && !covers(k) {
+                k += 1;
+            }
             if k == 0 || k >= len {
                 continue;
             }
             let chunk = Decimal::from(k as u64) * rest;
-            if chunk < size {
-                continue;
-            }
             if best.as_ref().is_none_or(|(b, _, _)| chunk < *b) {
                 best = Some((chunk, i, k));
             }
@@ -155,21 +188,17 @@ impl CartesianSet {
     }
 }
 
-/// Whether two charsets share at least one byte.
-fn charsets_intersect(a: &CharSet, b: &CharSet) -> bool {
-    a.get_alph_bytes().iter().any(|x| b.contains(x))
+/// The bytes two charsets have in common.
+fn mask_and(a: &ByteMask, b: &ByteMask) -> ByteMask {
+    std::array::from_fn(|i| a[i] & b[i])
 }
 
 /// Whether two Cartesian products share at least one candidate.
 ///
 /// Products of the same arity intersect iff every pair of corresponding
 /// charsets intersects.
-fn sets_intersect(a: &CartesianSet, b: &CartesianSet) -> bool {
-    a.len() == b.len()
-        && a.charsets()
-            .iter()
-            .zip(b.charsets())
-            .all(|(x, y)| charsets_intersect(x, y))
+fn masks_intersect(a: &[ByteMask], b: &[ByteMask]) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(x, y)| mask_and(x, y) != [0; 4])
 }
 
 /// A space of password candidates represented as a union of **pairwise
@@ -192,16 +221,17 @@ pub struct CartesianSpace {
 ///
 /// The intersection of two products of the same arity is the product of the
 /// pairwise charset intersections; products of different arity share nothing.
-fn intersection_size(a: &CartesianSet, b: &CartesianSet) -> Decimal {
-    if a.len() != b.len() {
+/// At most the size of either product, so it cannot overflow for members of a
+/// space.
+fn intersection_size(a: &[ByteMask], b: &[ByteMask]) -> Decimal {
+    if !masks_intersect(a, b) {
         return Decimal::ZERO;
     }
-    a.charsets()
-        .iter()
-        .zip(b.charsets())
+    a.iter()
+        .zip(b)
         .map(|(x, y)| {
-            let common = x.get_alph_bytes().iter().filter(|c| y.contains(c)).count();
-            Decimal::from(common as u64)
+            let common: u32 = mask_and(x, y).iter().map(|bits| bits.count_ones()).sum();
+            Decimal::from(common)
         })
         .product()
 }
@@ -218,10 +248,12 @@ impl PartialEq for CartesianSpace {
         if len != other.len() {
             return false;
         }
+        let theirs: Vec<_> = other.sets.iter().map(CartesianSet::masks).collect();
         let common: Decimal = self
             .sets
             .iter()
-            .flat_map(|a| other.sets.iter().map(move |b| intersection_size(a, b)))
+            .map(CartesianSet::masks)
+            .map(|a| -> Decimal { theirs.iter().map(|b| intersection_size(&a, b)).sum() })
             .sum();
         common == len
     }
@@ -248,8 +280,8 @@ impl Serialize for CartesianSpace {
 }
 
 impl<'de> Deserialize<'de> for CartesianSpace {
-    /// Accepts `{"sets": []}` as the empty space. Sets without candidates are
-    /// dropped, and overlapping sets are rejected.
+    /// Accepts `{"sets": []}` as the empty space. The rules of
+    /// [`CartesianSpace::from_sets`] apply.
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         #[derive(Deserialize)]
         struct Helper {
@@ -268,39 +300,54 @@ impl CartesianSpace {
     }
 
     /// A space containing a single product of the given charsets.
+    ///
+    /// # Panics
+    ///
+    /// If the product has more than [`Decimal::MAX`] candidates, about 7.9e28.
+    /// Use [`try_from_charsets`](CartesianSpace::try_from_charsets) for charsets
+    /// that come from user input.
     pub fn from_charsets(charsets: &[CharSet]) -> CartesianSpace {
-        let set = CartesianSet::from(charsets);
-        if set.num_elements() == Decimal::ZERO {
-            Self::empty()
-        } else {
-            CartesianSpace { sets: vec![set] }
-        }
+        Self::try_from_charsets(charsets).expect("cartesian space is too large")
+    }
+
+    /// A space containing a single product of the given charsets. Fails if it
+    /// has more than [`Decimal::MAX`] candidates.
+    pub fn try_from_charsets(charsets: &[CharSet]) -> anyhow::Result<CartesianSpace> {
+        Self::from_sets(&[CartesianSet::from(charsets)])
     }
 
     /// Build a space from Cartesian products, which must have the same number
-    /// of dimensions and must not overlap.
+    /// of dimensions, must not overlap and must not have more than
+    /// [`Decimal::MAX`] candidates in total.
     ///
-    /// Products with no candidates contribute nothing and are dropped.
+    /// Products with no candidates contribute nothing and are dropped, whatever
+    /// their number of dimensions.
     pub fn from_sets(sets: &[CartesianSet]) -> anyhow::Result<CartesianSpace> {
-        if let Some(first) = sets.first() {
-            for set in sets {
-                if set.len() != first.len() {
-                    return Err(anyhow!("given sets don't all have the same length!"));
-                }
+        let mut members = Vec::with_capacity(sets.len());
+        let mut total = Some(Decimal::ZERO);
+        for set in sets {
+            let size = set.checked_num_elements();
+            if size == Some(Decimal::ZERO) {
+                continue;
             }
+            total = total.zip(size).and_then(|(t, n)| t.checked_add(n));
+            members.push(set.clone());
         }
-        let members: Vec<CartesianSet> = sets
-            .iter()
-            .filter(|set| set.num_elements() > Decimal::ZERO)
-            .cloned()
-            .collect();
-        for i in 0..members.len() {
-            for j in i + 1..members.len() {
-                if sets_intersect(&members[i], &members[j]) {
-                    return Err(anyhow!(
-                        "cartesian union members must be disjoint, found an overlap"
-                    ));
-                }
+        if members.windows(2).any(|w| w[0].len() != w[1].len()) {
+            return Err(anyhow!("given sets don't all have the same length!"));
+        }
+        if total.is_none() {
+            return Err(anyhow!(
+                "cartesian space has more than {} candidates",
+                Decimal::MAX
+            ));
+        }
+        let masks: Vec<_> = members.iter().map(CartesianSet::masks).collect();
+        for (i, a) in masks.iter().enumerate() {
+            if masks[i + 1..].iter().any(|b| masks_intersect(a, b)) {
+                return Err(anyhow!(
+                    "cartesian union members must be disjoint, found an overlap"
+                ));
             }
         }
         Ok(CartesianSpace { sets: members })
@@ -333,25 +380,48 @@ impl CartesianSpace {
         self.sets.iter().flat_map(|set| set.iter())
     }
 
-    /// Merge members that can be represented as a single product.
+    /// Merge members that can be represented as a single product, until no two
+    /// members differ in exactly one dimension.
     ///
-    /// Replacing two members that differ in exactly one dimension by their
-    /// union preserves disjointness of the whole space.
+    /// Replacing members that differ in one dimension only by their union
+    /// preserves disjointness of the whole space. Merging along one dimension
+    /// can rule out a merge along another, so the result is not always the
+    /// smallest possible number of members.
     pub fn simplify(&mut self) {
-        let mut changed = true;
-        while changed {
-            changed = false;
-            'outer: for i in 0..self.sets.len().saturating_sub(1) {
-                for j in i + 1..self.sets.len() {
-                    if let Some(merged) = self.sets[i].merge(&self.sets[j]) {
-                        self.sets[i] = merged;
-                        self.sets.remove(j);
-                        changed = true;
-                        break 'outer;
-                    }
+        // All members have the same number of dimensions.
+        let dimensions = self.sets.first().map_or(0, CartesianSet::len);
+        let mut merged = true;
+        while merged {
+            merged = false;
+            for k in 0..dimensions {
+                merged |= self.merge_dimension(k);
+            }
+        }
+    }
+
+    /// Merge all members that differ in dimension `k` only. Each merged member
+    /// takes the place of its first part. Returns whether anything changed.
+    fn merge_dimension(&mut self, k: usize) -> bool {
+        let before = self.sets.len();
+        // position in `out` by the masks of all other dimensions
+        let mut positions: HashMap<Vec<ByteMask>, usize> = HashMap::with_capacity(before);
+        let mut out: Vec<CartesianSet> = Vec::with_capacity(before);
+        for set in self.sets.drain(..) {
+            let mut key = set.masks();
+            key.remove(k);
+            match positions.entry(key) {
+                Entry::Occupied(e) => {
+                    let first = &mut out[*e.get()].0[k];
+                    *first = first.union(&set.0[k]);
+                }
+                Entry::Vacant(e) => {
+                    e.insert(out.len());
+                    out.push(set);
                 }
             }
         }
+        self.sets = out;
+        self.sets.len() < before
     }
 }
 
@@ -404,43 +474,43 @@ impl CandidateSpace for CartesianSpace {
             self.sets.clear();
             return Box::new(all);
         }
-        // Pick the member yielding the smallest chunk of at least `need`; ties
+        let sizes: Vec<Decimal> = self.sets.iter().map(CartesianSet::num_elements).collect();
+        // Largest member from each position on.
+        let mut largest = sizes.clone();
+        for i in (1..largest.len()).rev() {
+            largest[i - 1] = largest[i - 1].max(largest[i]);
+        }
+        // Take whole members from the front until one of the others can hold
+        // what is still missing. That happens before the members run out,
+        // because all of them together hold more than `need`.
+        let mut missing = need;
+        let mut whole = 0;
+        while largest[whole] < missing {
+            missing -= sizes[whole];
+            whole += 1;
+        }
+        // Cut the member yielding the smallest chunk of at least `missing`; ties
         // keep the earlier member.
         let mut best: Option<(Decimal, usize)> = None;
-        for (idx, set) in self.sets.iter().enumerate() {
-            let len = set.num_elements();
-            if len < need {
+        for (idx, set) in self.sets.iter().enumerate().skip(whole) {
+            let len = sizes[idx];
+            if len < missing {
                 continue;
             }
-            let chunk = if len == need {
-                len
-            } else {
-                set.min_chunk(need).unwrap_or(len)
-            };
+            let chunk = set.min_chunk(missing).unwrap_or(len);
             if best.as_ref().is_none_or(|(b, _)| chunk < *b) {
                 best = Some((chunk, idx));
             }
         }
-        let Some((_, idx)) = best else {
-            // No member reaches `need` on its own; hand over everything.
-            let all = self.clone();
-            self.sets.clear();
-            return Box::new(all);
+        let (_, idx) = best.expect("a member holds at least the missing candidates");
+        let last = match self.sets[idx].split_off(missing) {
+            Some(part) => part,
+            // No proper cut: the member goes as a whole.
+            None => self.sets.remove(idx),
         };
-        let mut set = self.sets.remove(idx);
-        let len = set.num_elements();
-        let chunk = if len == need {
-            set
-        } else {
-            match set.split_off(need) {
-                Some(part) => {
-                    self.sets.insert(idx, set);
-                    part
-                }
-                None => set,
-            }
-        };
-        Box::new(CartesianSpace { sets: vec![chunk] })
+        let mut taken: Vec<CartesianSet> = self.sets.drain(..whole).collect();
+        taken.push(last);
+        Box::new(CartesianSpace { sets: taken })
     }
 
     fn contains(&self, candidate: &PasswordCandidate) -> bool {
@@ -727,15 +797,83 @@ mod test {
     }
 
     #[test]
-    fn test_split_off_union_without_member_large_enough_takes_whole_union() {
+    fn test_split_off_union_combines_members() {
         let mut s = CartesianSpace::from_sets(&[
             set(&[CharSet::custom_str("ab")]),
             set(&[CharSet::custom_str("cde")]),
         ])
         .unwrap();
         let chunk = s.split_off(Decimal::from(4));
-        assert_eq!(chunk.len(), Decimal::from(5));
-        assert!(s.is_empty());
+        assert_eq!(
+            chunk.iter().collect::<Vec<_>>(),
+            vec![b"a".to_vec(), b"b".to_vec(), b"c".to_vec(), b"d".to_vec()]
+        );
+        assert_eq!(s.iter().collect::<Vec<_>>(), vec![b"e".to_vec()]);
+    }
+
+    #[test]
+    fn test_split_off_union_overshoots_by_one_unit_at_most() {
+        // 26 members of 26^5 candidates each
+        let members: Vec<_> = (b'a'..=b'z')
+            .map(|c| {
+                let mut charsets = vec![CharSet::custom(vec![c])];
+                charsets.extend(vec![CharSet::Lower; 5]);
+                set(&charsets)
+            })
+            .collect();
+        let whole = CartesianSpace::from_sets(&members).unwrap();
+        let unit = Decimal::from(26u64.pow(4));
+        for size in [1u64, 456_976, 11_881_376, 12_000_000, 300_000_000] {
+            let size = Decimal::from(size);
+            let mut rest = whole.clone();
+            let chunk = rest.split_off(size);
+            assert!(chunk.len() >= size);
+            assert!(chunk.len() < size + unit, "{size}: {}", chunk.len());
+            assert_eq!(chunk.len() + rest.len(), whole.len());
+        }
+    }
+
+    #[test]
+    fn test_split_off_small_unions_exhaustively() {
+        let s = CartesianSpace::from_sets(&[
+            set(&[CharSet::custom_str("ab"), CharSet::custom_str("xyz")]),
+            set(&[CharSet::custom_str("c"), CharSet::custom_str("x")]),
+            set(&[CharSet::custom_str("de"), CharSet::custom_str("vwxyz")]),
+            set(&[CharSet::custom_str("f"), CharSet::custom_str("xy")]),
+        ])
+        .unwrap();
+        let mut all: Vec<_> = s.iter().collect();
+        all.sort();
+        for size in 0..25u64 {
+            let mut rest = s.clone();
+            let mut seen = Vec::new();
+            while !rest.is_empty() {
+                let before = rest.len();
+                let chunk = rest.split_off(Decimal::from(size));
+                assert!(chunk.len() >= Decimal::from(size.max(1)).min(before));
+                assert_eq!(chunk.len() + rest.len(), before);
+                seen.extend(chunk.iter());
+            }
+            seen.sort();
+            assert_eq!(seen, all, "size {size}");
+        }
+    }
+
+    #[test]
+    fn test_split_off_is_exact_for_huge_spaces() {
+        // 95 * 2^89, where the quotient size / rest has to be rounded
+        let mut dims = vec![CharSet::AllPrintable];
+        dims.extend(vec![CharSet::custom_str("01"); 89]);
+        let total = set(&dims).num_elements();
+        let rest = total / Decimal::from(95);
+        for k in [1u64, 40, 80, 93] {
+            for (extra, expected) in [(0, k), (1, k + 1)] {
+                let mut s = CartesianSpace::from_charsets(&dims);
+                let size = rest * Decimal::from(k) + Decimal::from(extra);
+                let chunk = s.split_off(size);
+                assert_eq!(chunk.len(), rest * Decimal::from(expected), "{k} + {extra}");
+            }
+        }
     }
 
     #[test]
@@ -882,5 +1020,97 @@ mod test {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn test_too_many_candidates_is_an_error() {
+        let long = |cs: CharSet, n: usize| vec![cs; n];
+        for (charset, fits) in [
+            (CharSet::AllPrintable, 14),
+            (CharSet::Lower, 20),
+            (CharSet::HexLower, 23),
+            (CharSet::Digits, 28),
+        ] {
+            assert!(CartesianSpace::try_from_charsets(&long(charset.clone(), fits)).is_ok());
+            let too_long = long(charset, fits + 1);
+            assert!(CartesianSpace::try_from_charsets(&too_long).is_err());
+            assert_eq!(set(&too_long).checked_num_elements(), None);
+            let json = serde_json::json!({ "sets": [too_long] });
+            assert!(serde_json::from_value::<CartesianSpace>(json).is_err());
+        }
+
+        // each member fits, all together do not
+        let members: Vec<_> = (0..8)
+            .map(|i| {
+                let mut dims = long(CharSet::Digits, 28);
+                dims.push(CharSet::custom(vec![b'a' + i]));
+                set(&dims)
+            })
+            .collect();
+        assert!(CartesianSpace::from_sets(&members[..7]).is_ok());
+        assert!(CartesianSpace::from_sets(&members).is_err());
+
+        // no candidates, however many dimensions
+        let mut dims = long(CharSet::AllPrintable, 40);
+        dims.push(CharSet::custom(Vec::<u8>::new()));
+        assert!(CartesianSpace::from_charsets(&dims).is_empty());
+    }
+
+    #[test]
+    #[should_panic(expected = "too large")]
+    fn test_from_charsets_panics_when_too_large() {
+        CartesianSpace::from_charsets(&vec![CharSet::AllPrintable; 15]);
+    }
+
+    #[test]
+    fn test_empty_members_are_dropped_before_comparing_lengths() {
+        let s: CartesianSpace =
+            serde_json::from_str(r#"{"sets":[[{"custom":""}],["digits","digits"]]}"#).unwrap();
+        assert_eq!(s.len(), Decimal::from(100));
+    }
+
+    #[test]
+    fn test_merge_needs_exactly_one_difference() {
+        let cs = CharSet::custom_str;
+        let ax = set(&[cs("a"), cs("x")]);
+        assert_eq!(
+            ax.merge(&set(&[cs("b"), cs("x")])),
+            Some(set(&[cs("ab"), cs("x")]))
+        );
+        assert_eq!(ax.merge(&set(&[cs("b"), cs("y")])), None);
+        assert_eq!(ax.merge(&ax), None);
+        assert_eq!(ax.merge(&set(&[cs("a")])), None);
+
+        // so members that differ in two dimensions stay apart
+        let mut s = CartesianSpace::from_sets(&[ax, set(&[cs("b"), cs("y")])]).unwrap();
+        s.simplify();
+        assert_eq!(s.sets().len(), 2);
+    }
+
+    #[test]
+    fn test_simplify_large_union() {
+        // all masks of 6 characters with at least one of each class
+        let classes = [
+            CharSet::Lower,
+            CharSet::Upper,
+            CharSet::Digits,
+            CharSet::Special,
+        ];
+        let members: Vec<_> = (0..4usize.pow(6))
+            .map(|n| (0..6).map(|i| n / 4usize.pow(i) % 4).collect::<Vec<_>>())
+            .filter(|mask| (0..4).all(|class| mask.contains(&class)))
+            .map(|mask| set(&mask.iter().map(|&c| classes[c].clone()).collect::<Vec<_>>()))
+            .collect();
+        assert_eq!(members.len(), 1560);
+        let original = CartesianSpace::from_sets(&members).unwrap();
+        let mut s = original.clone();
+        s.simplify();
+        assert!(s.sets().len() < 1560);
+        assert_eq!(s, original);
+        // the result is a valid space, and nothing is left to merge
+        CartesianSpace::from_sets(s.sets()).unwrap();
+        for (i, a) in s.sets().iter().enumerate() {
+            assert!(s.sets()[i + 1..].iter().all(|b| a.merge(b).is_none()));
+        }
     }
 }

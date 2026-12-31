@@ -148,10 +148,16 @@ products are rejected by `from_sets` and by JSON deserialization.
 
 - `candidate_at_index` uses mixed-radix arithmetic, last charset fastest.
 - `contains` checks one byte per dimension.
-- `split_off` cuts one charset dimension, choosing the dimension whose chunk
-  overshoots the requested size the least; if no proper cut exists it hands the
-  whole space over.
+- `split_off` takes whole products from the front while no single product is
+  large enough, then cuts one charset dimension of one product, choosing the cut
+  that overshoots the requested size the least; a product without a proper cut
+  is handed over whole.
 - `simplify` merges members that can be expressed as a single product.
+- All products must have the same number of dimensions. Products without
+  candidates are dropped first.
+- A space holds at most `Decimal::MAX` candidates, about 7.9e28. Larger ones
+  are errors in `from_sets`, `try_from_charsets` and JSON; `from_charsets`
+  panics.
 
 JSON:
 
@@ -322,7 +328,8 @@ JSON it can be left out. Unknown fields are errors.
 ## `InlineWordListSpace`
 
 Small, self-contained wordlists embedded in a spec; de-duplicated on
-construction, `$HEX` encoded when needed:
+construction, `$HEX` encoded when needed. Two inline spaces are equal if they
+hold the same words in any order.
 
 ```json
 {"type":"inline_wordlist","words":["password","admin","$HEX[8090a0]"]}
@@ -354,11 +361,12 @@ duplicate tracking because no base can contain a candidate twice.
 ## Splitting contract
 
 `split_off(size)` returns **at least** `size` candidates when the space has
-them. Fractions round up; sizes below one are treated as one. A cartesian space
+them. Fractions round up; sizes below one are treated as one. A cartesian product
 is cut along one charset dimension, so a chunk is always a multiple of
 `total / charset_len`; the least-overshooting dimension is chosen. If no proper
-cut exists (for example a 2x2 product asked for 3), the whole remaining space
-is returned. Repeated splitting therefore always makes progress and eventually
+cut exists (for example a 2x2 product asked for 3), the whole product is
+returned. A union gives whole products and at most one cut one, so only that
+last piece can overshoot. Repeated splitting therefore always makes progress and eventually
 empties the space.
 
 ## JSON overview
@@ -383,7 +391,7 @@ empties the space.
 
 - Wordlists: at most `u32::MAX` words and `u32::MAX` bytes per word; byte
   offsets are `u64`, so lists larger than 4 GiB work.
-- Space lengths are `Decimal`: exact up to about 7.9e28.
+- Space lengths are `Decimal`: exact up to about 7.9e28, the largest space.
 - Wordlist import and sorted-index construction currently hold the list in
   memory; a bounded-memory external sort is a recorded follow-up.
 
