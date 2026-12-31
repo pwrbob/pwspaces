@@ -33,3 +33,12 @@ jobs:
 
       - name: Tests
         run: cargo test --all-targets --all-features
+
+      # --all-targets leaves out the documentation examples.
+      - name: Documentation examples
+        run: cargo test --doc --all-features
+
+      - name: Documentation
+        run: cargo doc --no-deps --all-features
+        env:
+          RUSTDOCFLAGS: -D warnings

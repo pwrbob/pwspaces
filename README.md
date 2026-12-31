@@ -57,15 +57,17 @@ Wordlists:
 ```rust
 use std::path::{Path, PathBuf};
 use pwspaces::wordlist::WordList;
-use pwspaces::WordListSpace;
+use pwspaces::{CandidateSpace, WordListSpace};
 
+// The directory must exist; import fills it.
+std::fs::create_dir_all("./wordlists/rockyou")?;
 let wl = WordList::import(
     Path::new("rockyou.txt"),
     PathBuf::from("./wordlists/rockyou"),
     Some(5000), // one index entry per 5000 words
 )?;
 println!("{} words, id {:?}", wl.len(), wl.wordlist_id());
-let space = WordListSpace::new(wl);
+let space = WordListSpace::new(wl.clone());
 
 // Exact lookup via the sorted index.
 let _is_present = space.contains(&b"letmein".to_vec());
@@ -136,9 +138,17 @@ Equality is set equality (order-insensitive, byte-membership based), so
 `split_off(k)` moves the first `k` bytes into the returned charset and leaves
 the rest in place; `union` returns a canonical built-in variant when possible.
 
-Custom charsets serialize losslessly: a plain string when the bytes are valid,
-unambiguous UTF-8, otherwise `$HEX[..]`. The same convention is shared with
-inline wordlists.
+In JSON a built-in charset is its name (`"digits"`, `"upper"`, `"lower"`,
+`"special"`, `"all_printable"`, `"hex_lower"`, `"hex_upper"`) and a custom one is
+an object with its bytes:
+
+```json
+{"custom":"abc"}
+```
+
+The bytes serialize losslessly: a plain string when they are valid, unambiguous
+UTF-8, otherwise `$HEX[..]`, as in `{"custom":"$HEX[80ff]"}`. The same
+convention is shared with inline wordlists.
 
 ### `CartesianSpace`
 
@@ -333,7 +343,7 @@ empties the space.
 ## JSON overview
 
 ```json
-{"type":"cartesian","sets":[["digits"],["lower","lower"]]}
+{"type":"cartesian","sets":[["digits","digits"],["lower",{"custom":"abc"}]]}
 {"type":"wordlist","wordlist_path":"/data/rockyou","indices":[[0,4999]]}
 {"type":"inline_wordlist","words":["password","admin"]}
 ```
@@ -347,6 +357,12 @@ empties the space.
 | `-a 3` | brute force | `CartesianSpace` | supported |
 | `-a 6/7` | hybrid | — | not represented yet |
 | `-a 0 -r` | rules | `RuledSpace` | deferred until rules are implemented |
+
+Unlike hashcat, wordlist import does not decode `$HEX[..]` lines. A line such as
+`$HEX[703a77]`, which hashcat reads as `p:w`, is the 12-character word itself here,
+as with hashcat's `--wordlist-autohex-disable`. Decode such lines before
+importing a list of cracked passwords. (`$HEX[..]` in the JSON of a space is
+decoded.)
 
 ## Limits
 
