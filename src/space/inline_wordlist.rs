@@ -1,6 +1,7 @@
 use crate::{CandidateSpace, ConcreteSpace, PasswordCandidate, split_size};
 use rust_decimal::{Decimal, prelude::ToPrimitive};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use std::collections::HashSet;
 
 use super::hexbytes;
 
@@ -16,17 +17,32 @@ use super::hexbytes;
 /// Serializes as `{"words": ["password", "admin", "$HEX[8090a0]"]}`. Bytes that
 /// are not lossless, unambiguous UTF-8 are hex-encoded using the shared
 /// [`super::hexbytes`] convention.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct InlineWordListSpace {
     words: Vec<PasswordCandidate>,
 }
+
+/// Set equality, as for the other spaces: the order of the words does not
+/// matter, although iteration and splitting follow it.
+impl PartialEq for InlineWordListSpace {
+    fn eq(&self, other: &Self) -> bool {
+        // Words are unique, so equally many words that are all in `other` are
+        // the same words.
+        self.words.len() == other.words.len() && {
+            let theirs: HashSet<_> = other.words.iter().collect();
+            self.words.iter().all(|word| theirs.contains(word))
+        }
+    }
+}
+
+impl Eq for InlineWordListSpace {}
 
 impl InlineWordListSpace {
     /// Build a space from words, dropping duplicates while keeping the first
     /// occurrence. Inline lists are meant to be small; this uses a hash set
     /// proportional to the number of distinct words.
     pub fn new(words: Vec<PasswordCandidate>) -> Self {
-        let mut seen = std::collections::HashSet::with_capacity(words.len());
+        let mut seen = HashSet::with_capacity(words.len());
         let mut unique = Vec::with_capacity(words.len());
         for word in words {
             if seen.insert(word.clone()) {
@@ -272,5 +288,17 @@ mod test {
             space.to_concrete(),
             ConcreteSpace::InlineWordlist(_)
         ));
+    }
+
+    #[test]
+    fn test_equality_is_set_based() {
+        let space = |words: &[&str]| {
+            InlineWordListSpace::new(words.iter().map(|w| w.as_bytes().to_vec()).collect())
+        };
+        assert_eq!(space(&["a", "b"]), space(&["b", "a"]));
+        assert_eq!(space(&["a", "b", "a"]), space(&["b", "a"]));
+        assert_ne!(space(&["a", "b"]), space(&["a", "c"]));
+        assert_ne!(space(&["a", "b"]), space(&["a"]));
+        assert_eq!(space(&[]), space(&[]));
     }
 }
